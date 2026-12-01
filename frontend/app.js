@@ -3,7 +3,7 @@
 //  4. Geometry           5. Map, basemaps & overlays
 //  6. Permit layers      7. Data loading         8. Table & map rendering
 //  9. Details modal     10. Search & tabs       11. Live GPS navigation
-// 12. Drawer (register panel) & UI   13. Analysis (permits by district & year)   14. Start
+// 12. Drawer (register panel) & UI   13. Analysis (permits by district & year)   14. Print / PDF   15. Start
 
 // ---------- 1. Helpers ----------
 const $ = (id) => document.getElementById(id);
@@ -233,6 +233,63 @@ function vertices(r) {
 const map = L.map('map', { zoomControl: false }).setView([3.848, 11.502], 12);
 L.control.zoom({ position: 'bottomright' }).addTo(map);
 
+// Graphic scale in two divisions (black / white), e.g. 0 — 2.5 — 5 km
+const metresPerPixel = () => 40075016.686 * Math.cos(map.getCenter().lat * Math.PI / 180) / Math.pow(2, map.getZoom() + 8);
+const ScaleBar = L.Control.extend({
+  options: { position: 'bottomright', maxWidth: 180 },
+  onAdd(m) {
+    this._div = L.DomUtil.create('div', 'scale-bar');
+    m.on('zoomend moveend resize', this._update, this);
+    this._update();
+    return this._div;
+  },
+  _update() {
+    const mpp = metresPerPixel(), maxHalf = mpp * this.options.maxWidth / 2;
+    const p = Math.pow(10, Math.floor(Math.log10(maxHalf)));
+    const half = [5, 2.5, 2, 1].map(k => k * p).find(v => v <= maxHalf) || p;   // length of one division
+    const w = Math.round(half / mpp);                                            // in pixels
+    const km = half * 2 >= 1000, f = (v) => (km ? +(v / 1000).toFixed(2) : Math.round(v)).toLocaleString('fr-FR');
+    this._div.innerHTML =
+      `<div class="sb-labels" style="width:${2 * w}px"><span style="left:0">0</span><span style="left:${w}px">${f(half)}</span>` +
+      `<span style="left:${2 * w}px">${f(2 * half)}&nbsp;${km ? 'km' : 'm'}</span></div>` +
+      `<div class="sb-bar"><i style="width:${w}px"></i><i style="width:${w}px"></i></div>`;
+  }
+});
+new ScaleBar().addTo(map);
+
+// Scale ratio (e.g. 1:25 000), true on screen at 96 dpi and on the printed page at 100 %
+function niceScale(d) { const p = Math.pow(10, Math.floor(Math.log10(d)) - 1); return Math.round(d / p) * p; }
+const ScaleRatio = L.Control.extend({
+  options: { position: 'bottomright' },
+  onAdd(m) {
+    this._div = L.DomUtil.create('div', 'scale-ratio');
+    m.on('zoomend moveend resize', this._update, this);
+    this._update();
+    return this._div;
+  },
+  _update() {
+    this._div.textContent = 'Échelle 1:' + niceScale(metresPerPixel() * 96 / 0.0254).toLocaleString('fr-FR');
+  }
+});
+new ScaleRatio().addTo(map);
+
+// North arrow (top-right corner); its width in pixels can be changed (screen default 46 px)
+const NORTH_SIZES = { S: 36, M: 56, L: 80, XL: 110 };
+const NorthArrow = L.Control.extend({
+  options: { position: 'topright' },
+  onAdd() {
+    this._div = L.DomUtil.create('div', 'north-arrow');
+    this._div.title = 'Nord';
+    this.setSize(46);
+    return this._div;
+  },
+  setSize(w) {
+    const h = Math.round(w * 1.3);
+    this._div.innerHTML = `<svg viewBox="0 0 40 52" width="${w}" height="${h}"><polygon points="20,4 30,40 20,33 10,40" fill="#0f172a"/><polygon points="20,4 20,33 10,40" fill="#fff" stroke="#0f172a" stroke-width="1.2"/><text x="20" y="51" text-anchor="middle" font-size="11" font-weight="700" fill="#0f172a">N</text></svg>`;
+  }
+});
+const northArrow = new NorthArrow().addTo(map);
+
 const tiles = (url, attribution, opts = {}) => L.tileLayer(url, { maxZoom: 19, attribution, ...opts });
 const google = (lyr) => tiles(`https://mt1.google.com/vt/lyrs=${lyr}&x={x}&y={y}&z={z}`, 'Map data © Google', { maxZoom: 20 });
 const baseLayers = {
@@ -244,6 +301,8 @@ const baseLayers = {
   'Streets (Esri)': tiles('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}', 'Tiles &copy; Esri')
 };
 baseLayers['Google Satellite'].addTo(map);
+let activeBase = { name: 'Google Satellite', layer: baseLayers['Google Satellite'] };
+map.on('baselayerchange', (e) => { activeBase = { name: e.name, layer: e.layer }; });
 
 // Small popup builder shared by the overlay layers
 const infoPopup = (header, rows) => `<div style="font-family:sans-serif;font-size:12px;">${header}${rows.map(([k, v]) => `<strong>${k}:</strong>${v}`).join('<br>')}</div>`;
@@ -1029,7 +1088,7 @@ function renderYearChart(stats) {
   setHTML('an-chart', keys.length ? `<div class="bars${monthly ? ' months' : ''}">${keys.map(k => {
     const v = data[k] || 0, on = sel !== 'all' && String(k) === sel;
     const name = monthly && k !== 'n.d.' ? `${MONTHS_FULL[k - 1]} ${anYear}` : k;
-    return `<button class="bar${on ? ' on' : ''}${sel !== 'all' && !on ? ' dim' : ''}" data-k="${k}" title="${name} : ${v} permis">
+    return `<button class="bar${on ? ' on' : ''}${sel !== 'all' && !on ? ' dim' : ''}${v ? '' : ' zero'}" data-k="${k}" title="${name} : ${v} permis">
       <span class="col" style="height:${(v / max) * 100}%"></span><span class="tip">${v}</span><span class="yr">${label(k)}</span></button>`;
   }).join('')}</div>` : '<p class="muted">Aucune date dans les permis.</p>');
   document.querySelectorAll('#an-chart .bar').forEach(b => b.onclick = () => {
@@ -1114,8 +1173,9 @@ document.querySelectorAll('#an-metric button').forEach(b => b.onclick = () => {
 on('an-reset', 'click', () => { selDistrict = null; anYear = 'all'; anMonth = 'all'; refreshAnalysis(); });
 
 // District boundaries as a normal map layer (always available, independent of the analysis)
+const BOUNDS_STYLE = { color: '#7c2d12', weight: 2.5, opacity: .9, fill: false, dashArray: '8 5' };
 const districtBoundsLayer = L.geoJSON(null, {
-  style: { color: '#7c2d12', weight: 2.5, opacity: .9, fill: false, dashArray: '8 5' },
+  style: BOUNDS_STYLE,
   onEachFeature: (f, l) => {
     const p = f.properties || {};
     l.bindPopup(infoPopup(`<h4 style="margin:0 0 5px;color:#7c2d12;">${p.nom || 'Yaoundé ' + (p.__n || '?')}</h4>`,
@@ -1127,6 +1187,285 @@ layersCtl.addOverlay(districtBoundsLayer, 'Arrondissements (Yaoundé)');
 districtBoundsLayer.addTo(map);
 loadDistricts().then(gj => { if (gj) districtBoundsLayer.addData(gj); });
 
-// ---------- 14. Start ----------
+// ---------- 14. Print / PDF (one A4 landscape page: map + legend + analysis) ----------
+// The 🖨️ buttons open a small options window (title, show only Yaoundé, basemap). The page is then
+// laid out at the size of an A4 sheet, the tiles are loaded and the browser print window opens:
+// choose "Save as PDF" (Enregistrer au format PDF).
+const PRINT_VIEW = { center: null, zoom: null, removed: [], mask: null, filled: false, titles: { analysis: '', map: '' } };
+const printMode = () => (analysisOpen() ? 'analysis' : 'map');
+const today = () => new Date().toLocaleDateString('fr-FR', { day: '2-digit', month: 'long', year: 'numeric' });
+map.createPane('maskPane').style.zIndex = 450;            // above the basemap, zones and parcels; below labels
+map.getPane('maskPane').style.pointerEvents = 'none';
+
+function tilesLoaded(ms = 3000) {
+  return new Promise(res => {
+    const l = activeBase.layer, t = setTimeout(res, ms);
+    if (!l || !map.hasLayer(l) || !l.isLoading || !l.isLoading()) { clearTimeout(t); return setTimeout(res, 400); }
+    l.once('load', () => { clearTimeout(t); setTimeout(res, 300); });
+  });
+}
+
+// Outer boundary of Yaoundé (the 7 districts merged by the server), or the districts themselves as a fallback
+let outlineGeo = null;
+async function loadOutline() {
+  if (outlineGeo) return outlineGeo;
+  try { const r = await fetch(`${API_BASE}/api/yaounde-outline`); if (r.ok) outlineGeo = await r.json(); } catch (e) {}
+  if (!outlineGeo || !(outlineGeo.features || outlineGeo.coordinates)) outlineGeo = await loadDistricts();
+  return outlineGeo;
+}
+// Outer rings of every polygon, as Leaflet [lat, lng] lists
+function outerRings(gj) {
+  const rings = [];
+  (gj && gj.features ? gj.features.map(f => f.geometry) : [gj]).forEach(g => {
+    if (!g) return;
+    const polys = g.type === 'Polygon' ? [g.coordinates] : g.type === 'MultiPolygon' ? g.coordinates : [];
+    polys.forEach(p => rings.push(p[0].map(([x, y]) => { const [lng, lat] = isUTM(x, y) ? toWGS(x, y) : [x, y]; return [lat, lng]; })));
+  });
+  return rings;
+}
+// White mask over everything outside Yaoundé, with a dark outline of the city
+async function addMask() {
+  const rings = outerRings(await loadOutline());
+  if (!rings.length) return null;
+  const world = [[-89, -179.9], [-89, 179.9], [89, 179.9], [89, -179.9]];
+  return L.layerGroup([
+    L.polygon([world, ...rings], { pane: 'maskPane', stroke: false, fillColor: '#ffffff', fillOpacity: 1, interactive: false }),
+    L.polygon(rings, { pane: 'maskPane', fill: false, color: '#0f172a', weight: 2.2, interactive: false })
+  ]).addTo(map);
+}
+
+const defaultPrintTitle = () => analysisOpen()
+  ? 'Répartition des permis de construire par arrondissement — Yaoundé'
+  : 'Permis de construire de Yaoundé — parcelles et bâtiments autorisés';
+
+function fillPrintPage(keepBase) {
+  const analysing = analysisOpen();
+  const metric = anMetric === 'density' ? 'densité (permis / km²)' : 'nombre de permis';
+  const dateBasis = anDateBasis === 'input' ? 'date de saisie' : 'date de délivrance';
+  setHTML('print-title', PRINT_VIEW.titles[printMode()] || defaultPrintTitle());
+  setHTML('print-sub', analysing
+    ? `Période : ${anYear === 'all' ? 'toutes les années' : periodText().trim()} · Indicateur : ${metric} · Selon la ${dateBasis}${selDistrict ? ` · Arrondissement sélectionné : Yaoundé ${selDistrict}` : ''}`
+    : `${globalPermitData.length} permis enregistrés dans MBANI WebGIS`);
+  // Right column: the analysis when the panel is open, otherwise the map legend
+  const side = $('print-side');
+  if (analysing) {
+    side.innerHTML = `
+      <div class="pcol"><section><h4>Légende</h4><div class="p-legend">${$('an-legend').innerHTML}</div>
+        <div class="lg"><span class="sw" style="border:2.5px dashed #7c2d12"></span>Limite d'arrondissement</div></section></div>
+      <div class="pcol"><section><h4>Chiffres clés</h4><div class="kpis">${$('an-kpis').innerHTML}</div></section>
+        <section><h4>${$('an-chart-title').childNodes[0].textContent.trim()}</h4><div class="p-chart">${$('an-chart').innerHTML}</div></section></div>
+      <div class="pcol"><section><h4>Classement des arrondissements</h4><table class="an-table">${$('an-table').innerHTML}</table></section></div>`;
+  } else {
+    // one column per legend group (Permis, Zonage POS, Limites)
+    side.innerHTML = $('legend-card').innerHTML.trim().split(/(?=<h4>)/).map(g => `<div class="pcol"><section>${g}</section></div>`).join('');
+  }
+  $('print-foot').textContent = PRINT_VIEW.sourceEdited ? $('pd-source').value.trim() : defaultSourceText(keepBase);
+}
+// Default text of the sources box (editable in the print window)
+function defaultSourceText(keepBase) {
+  const base = keepBase
+    ? `fond de carte : ${activeBase.name} (© ${/google/i.test(activeBase.name) ? 'Google' : /esri/i.test(activeBase.name) ? 'Esri' : 'contributeurs OpenStreetMap'})`
+    : 'sans fond de carte';
+  return `Sources : base de données MBANI WebGIS (PostgreSQL / PostGIS – Supabase) ; limites des arrondissements (table « Yaounde ») ; ${base}.\n` +
+    `Système de coordonnées : WGS 84 / UTM zone 32N (EPSG:32632) · Réalisation : MBANI Silas · ${today()}`;
+}
+
+// Printable area at 96 px per inch, inside 10 mm margins: A4 = 277 x 190 mm, A3 = 400 x 277 mm (landscape)
+const PAPER_MM = { A4: [277, 190], A3: [400, 277] };
+const PX_PER_MM = 96 / 25.4;
+const PRINT_ELS = ['map', 'print-head', 'print-side', 'print-foot', 'print-frame'];
+const place = (id, r) => Object.assign($(id).style, { left: r.x + 'px', top: r.y + 'px', width: r.w + 'px', height: r.h === 'auto' ? 'auto' : r.h + 'px' });
+
+// Positions on the page. The map and its title share one framed box: the title band sits at the top
+// of the box, directly above the map; the UTM coordinates (if chosen) run in a band around the map.
+// The browser margins are set to 0 (so Chrome prints no date, title or file path) and the 10 mm
+// margin is built into the page here (offset O).
+const O = Math.round(10 * PX_PER_MM);
+const placeO = (id, r) => place(id, { ...r, x: r.x + O, y: r.y + O });
+function layoutPage(paper, orient, layout, coords, titleIn) {
+  const [lw, lh] = PAPER_MM[paper];
+  const [wmm, hmm] = orient === 'portrait' ? [lh, lw] : [lw, lh];
+  const W = Math.floor(wmm * PX_PER_MM), H = Math.floor(hmm * PX_PER_MM);
+  const a3 = paper === 'A3', F = coords ? (a3 ? 30 : 24) : 0;
+  const headH = a3 ? 78 : 60, gap = 10;
+  const side = $('print-side'), foot = $('print-foot');
+  side.className = ''; side.style.maxHeight = '';
+  // Title above the frame (T = height it takes at the top of the page) or inside the frame
+  const T = titleIn ? 0 : headH + 6;
+  $('print-head').className = titleIn ? '' : 'outside';
+  // Sources box: full width at the bottom, as high as its text
+  placeO('print-foot', { x: 0, y: 0, w: W, h: 'auto' });
+  const footH = foot.offsetHeight;
+  foot.style.top = (O + H - footH) + 'px';
+  let box;                                                         // the framed box: title + map
+  if (layout === 'full') {
+    box = { x: 0, y: T, w: W, h: H - T - footH - gap };
+  } else if (orient === 'landscape') {
+    const sw = a3 ? 400 : 300;
+    box = { x: 0, y: T, w: W - sw - 12, h: H - T - footH - gap };
+    placeO('print-side', { x: W - sw, y: T, w: sw, h: box.h });
+  } else {                                                          // portrait: legend and analysis under the box,
+    side.className = 'wide';                                        // only as high as they need
+    placeO('print-side', { x: 0, y: 0, w: W, h: 'auto' });
+    const sh = Math.min(side.offsetHeight, Math.round(H * 0.4));
+    box = { x: 0, y: T, w: W, h: H - T - footH - gap - sh - 12 };
+    placeO('print-side', { x: 0, y: T + box.h + 12, w: W, h: sh });
+  }
+  const inH = titleIn ? headH : 0;                                  // title band inside the frame
+  const m = { x: box.x + F, y: box.y + inH + F, w: box.w - 2 * F, h: box.h - inH - 2 * F };
+  placeO('print-frame', box);
+  if (titleIn) placeO('print-head', { x: box.x, y: box.y, w: box.w, h: headH });
+  else placeO('print-head', { x: 0, y: 0, w: W, h: headH });       // across the page, above the frame
+  placeO('map', m);
+  if (layout === 'full') {                                          // legend box in the bottom-left corner of the map
+    side.className = 'overlay';
+    placeO('print-side', { x: m.x + 12, y: 0, w: a3 ? 380 : 290, h: 'auto' });
+    side.style.maxHeight = Math.round(m.h * 0.62) + 'px';
+    side.style.top = (O + m.y + m.h - 12 - side.offsetHeight) + 'px';
+  }
+  return { W, H, F, headH: inH, m: { ...m, x: m.x + O, y: m.y + O } };
+}
+
+// Tick marks and UTM labels (metres, zone 32N) in the band around the map.
+// Exactly 4 round values per axis, evenly spaced and centred: the largest round step
+// (…, 20 000, 10 000, 5 000, 2 500, 2 000, 1 000 m…) that still gives 4 values inside the frame.
+function fourTicks(min, max) {
+  // 4 round values spread over the whole side of the frame (largest step that still fits 4 ticks)
+  const span = max - min, margin = span * 0.05;                     // keep labels away from the corners
+  const lo = min + margin, hi = max - margin;
+  const mult = [8, 7.5, 6, 5, 4, 3, 2.5, 2, 1.5, 1];
+  for (let p = Math.pow(10, Math.ceil(Math.log10(span))); p >= 1; p /= 10) {
+    for (const m of mult) {
+      const st = m * p;
+      if (st * 3 > hi - lo) continue;
+      const first = Math.ceil(lo / st) * st;
+      if (first + 3 * st > hi) continue;
+      // centre the 4 ticks if the step leaves room on both sides
+      const room = hi - (first + 3 * st), shift = Math.floor(room / 2 / st) * st;
+      return [0, 1, 2, 3].map(i => first + shift + i * st);
+    }
+  }
+  return [0, 1, 2, 3].map(i => lo + (hi - lo) * i / 3);
+}
+function drawFrame(F, top) {
+  const fr = $('print-frame');
+  fr.innerHTML = '';
+  if (!F) return;
+  // positions inside the frame: the map starts F px from the left and (title band + F) px from the top
+  const size = map.getSize(), b = map.getBounds();
+  const sw = toUTM(b.getWest(), b.getSouth()), ne = toUTM(b.getEast(), b.getNorth());
+  const midE = (sw[0] + ne[0]) / 2, midN = (sw[1] + ne[1]) / 2;
+  const fmtM = (v) => Math.round(v).toLocaleString('fr-FR');
+  const add = (cls, css, text = '') => { const d = document.createElement('div'); d.className = cls; Object.assign(d.style, css); d.textContent = text; fr.appendChild(d); return d; };
+  const tick = 7;
+  // Eastings (labels on top and bottom)
+  for (const e of fourTicks(sw[0], ne[0])) {
+    const [lng, lat] = toWGS(e, midN), x = map.latLngToContainerPoint([lat, lng]).x;
+    const X = F + x;
+    add('ft', { left: (X - 0.5) + 'px', top: (top + F - tick) + 'px', width: '1px', height: tick + 'px' });
+    add('ft', { left: (X - 0.5) + 'px', top: (top + F + size.y) + 'px', width: '1px', height: tick + 'px' });
+    add('fl', { left: X + 'px', top: (top + 3) + 'px', transform: 'translateX(-50%)' }, fmtM(e) + ' E');
+    add('fl', { left: X + 'px', bottom: '3px', transform: 'translateX(-50%)' }, fmtM(e) + ' E');
+  }
+  // Northings (labels on the left and right, written vertically)
+  for (const n of fourTicks(sw[1], ne[1])) {
+    const [lng, lat] = toWGS(midE, n), y = map.latLngToContainerPoint([lat, lng]).y;
+    const Y = top + F + y;
+    add('ft', { left: (F - tick) + 'px', top: (Y - 0.5) + 'px', width: tick + 'px', height: '1px' });
+    add('ft', { left: (F + size.x) + 'px', top: (Y - 0.5) + 'px', width: tick + 'px', height: '1px' });
+    add('fl v', { left: '3px', top: Y + 'px', transform: 'translateY(-50%) rotate(180deg)' }, fmtM(n) + ' N');
+    add('fl v', { right: '3px', top: Y + 'px', transform: 'translateY(-50%) rotate(180deg)' }, fmtM(n) + ' N');
+  }
+}
+
+async function printMap() {
+  if (document.body.classList.contains('printing')) return;
+  const onlyYaounde = $('pd-mask').checked, keepBase = $('pd-base').checked;
+  const paper = $('pd-paper').value, orient = $('pd-orient').value, layout = $('pd-layout').value, framed = $('pd-frame').checked;
+  const arrow = NORTH_SIZES[$('pd-north').value] || NORTH_SIZES.M;
+  const titleIn = $('pd-titlepos').value === 'in';
+  const sizeFactor = parseFloat($('pd-size').value) || 1;
+  northArrow.setSize(paper === 'A3' ? Math.round(arrow * 1.3) : arrow);
+  PRINT_VIEW.mapCss = $('map').style.cssText;
+  // Page size for the browser print window
+  let ps = $('print-page-style');
+  if (!ps) { ps = document.createElement('style'); ps.id = 'print-page-style'; document.head.appendChild(ps); }
+  ps.textContent = `@page { size: ${paper} ${orient}; margin: 0; }`;   // no browser header / footer
+  const typed = $('pd-title').value.trim();
+  PRINT_VIEW.titles[printMode()] = typed === defaultPrintTitle() ? '' : typed;
+  $('print-dialog').classList.remove('open');
+  PRINT_VIEW.center = map.getCenter(); PRINT_VIEW.zoom = map.getZoom();
+  const analysing = analysisOpen();
+  if (analysing) await refreshAnalysis();
+
+  PRINT_VIEW.removed = [];
+  if (!keepBase && activeBase.layer && map.hasLayer(activeBase.layer)) { map.removeLayer(activeBase.layer); PRINT_VIEW.removed.push(activeBase.layer); }
+  // Without basemap and without analysis colours, Yaoundé is drawn as a light grey shape
+  PRINT_VIEW.filled = !keepBase && !analysing && districtBoundsLayer.getLayers().length > 0;
+  if (PRINT_VIEW.filled) { districtBoundsLayer.setStyle({ ...BOUNDS_STYLE, fill: true, fillColor: '#f1f5f9', fillOpacity: 1 }); districtBoundsLayer.bringToBack(); }
+  PRINT_VIEW.mask = onlyYaounde ? await addMask() : null;
+
+  map.attributionControl.setPrefix(false);
+  fillPrintPage(keepBase);
+  document.body.classList.add('printing');
+  if (analysing) document.body.classList.add('printing-analysis');
+  if (!keepBase) document.body.classList.add('printing-nobase');
+  if (paper === 'A3') document.body.classList.add('p-a3');
+  if (framed) document.body.classList.add('print-framed');   // coordinates on the frame
+  const page = layoutPage(paper, orient, layout, framed, titleIn);
+  map.invalidateSize();
+  // Frame the page on Yaoundé (more room around it when the title and legend sit on the map)
+  const shape = PRINT_VIEW.mask ? L.featureGroup(PRINT_VIEW.mask.getLayers().slice(1))
+    : analysing && districtLayer.getLayers().length ? districtLayer
+    : districtBoundsLayer.getLayers().length ? districtBoundsLayer : null;
+  // Fractional zoom while printing, so Yaoundé fills the frame exactly (the screen map only uses whole zoom steps),
+  // then the size chosen in the print window (100 % = fitted to the frame)
+  PRINT_VIEW.zoomSnap = map.options.zoomSnap;
+  map.options.zoomSnap = 0;
+  const pad = layout === 'full' ? [Math.round(page.m.w * 0.05), Math.round(page.m.h * 0.06)] : [10, 10];
+  if (shape) {
+    map.fitBounds(shape.getBounds(), { padding: pad, animate: false });
+    if (sizeFactor !== 1) map.setZoom(map.getZoom() + Math.log2(sizeFactor), { animate: false });
+  } else map.setView(PRINT_VIEW.center, PRINT_VIEW.zoom, { animate: false });
+  if (layout === 'full') { const sd = $('print-side'); sd.style.top = (page.m.y + page.m.h - 12 - sd.offsetHeight) + 'px'; }
+  // the map moved: put the legend box back in its corner (the coordinates frame uses the map size)
+  drawFrame(framed ? page.F : 0, page.headH);
+  if (keepBase) await tilesLoaded(); else await new Promise(r => setTimeout(r, 400));
+  window.print();
+}
+function endPrint() {
+  if (!document.body.classList.contains('printing')) return;
+  document.body.classList.remove('printing', 'printing-analysis', 'printing-nobase', 'p-a3', 'print-framed');
+  // Back to the screen layout
+  PRINT_ELS.forEach(id => { if (id !== 'map') $(id).removeAttribute('style'); });
+  $('map').style.cssText = PRINT_VIEW.mapCss || '';
+  $('print-head').className = ''; $('print-side').className = ''; $('print-frame').innerHTML = '';
+  northArrow.setSize(46);
+  if (PRINT_VIEW.zoomSnap !== undefined) map.options.zoomSnap = PRINT_VIEW.zoomSnap;
+  map.attributionControl.setPrefix('<a href="https://leafletjs.com" title="A JavaScript library for interactive maps">Leaflet</a>');
+  if (PRINT_VIEW.mask) { map.removeLayer(PRINT_VIEW.mask); PRINT_VIEW.mask = null; }
+  PRINT_VIEW.removed.forEach(l => l.addTo(map)); PRINT_VIEW.removed = [];
+  if (PRINT_VIEW.filled) { districtBoundsLayer.setStyle(BOUNDS_STYLE); PRINT_VIEW.filled = false; }
+  map.invalidateSize();
+  if (PRINT_VIEW.center) map.setView(PRINT_VIEW.center, PRINT_VIEW.zoom);
+}
+window.addEventListener('afterprint', endPrint);
+
+// Options window opened by every 🖨️ button
+function openPrintDialog() {
+  $('pd-title').value = PRINT_VIEW.titles[printMode()] || defaultPrintTitle();
+  if (!PRINT_VIEW.sourceEdited) $('pd-source').value = defaultSourceText($('pd-base').checked);
+  $('print-dialog').classList.add('open');
+}
+document.querySelectorAll('[data-print]').forEach(b => b.addEventListener('click', openPrintDialog));
+on('pd-go', 'click', printMap);
+on('pd-source', 'input', () => { PRINT_VIEW.sourceEdited = true; });
+on('pd-base', 'change', () => { if (!PRINT_VIEW.sourceEdited) $('pd-source').value = defaultSourceText($('pd-base').checked); });
+on('pd-reset-source', 'click', () => { PRINT_VIEW.sourceEdited = false; $('pd-source').value = defaultSourceText($('pd-base').checked); });
+on('pd-cancel', 'click', () => $('print-dialog').classList.remove('open'));
+on('pd-reset-title', 'click', () => { PRINT_VIEW.titles[printMode()] = ''; $('pd-title').value = defaultPrintTitle(); });
+on('print-close', 'click', endPrint);
+
+// ---------- 15. Start ----------
 setTab(false);
 loadBuildingPermit();
