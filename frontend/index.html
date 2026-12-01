@@ -44,7 +44,7 @@
   .permit-count { background: #fff; color: var(--ink); border-radius: 999px; font-size: 12px; padding: 1px 7px; font-weight: 700; }
 
   /* ---------- Floating buttons (right) ---------- */
-  .fabs { position: fixed; right: 14px; top: calc(var(--top) + 64px); z-index: 900; display: flex; flex-direction: column; gap: 10px; }
+  .fabs { position: fixed; right: 14px; top: calc(var(--top) + 150px); z-index: 900; display: flex; flex-direction: column; gap: 10px; }
   .fab { width: 46px; height: 46px; border-radius: 12px; border: 0; background: var(--card); box-shadow: var(--shadow); font-size: 20px; display: grid; place-items: center; }
   .fab:hover, .fab.active { background: var(--ink); color: #fff; }
   #toggleAllGeomBtn { font-size: 0; }
@@ -182,6 +182,102 @@
   .leaflet-tooltip.dist-name::before { display: none; }
   body.analysis-open .leaflet-tooltip.dist-name { display: none; }   /* the analysis map shows its own labels */
 
+  /* ---------- Scale, scale ratio and north arrow ---------- */
+  .scale-bar { background: rgba(255,255,255,.88); border-radius: 4px; padding: 3px 22px 6px 10px; }
+  .sb-labels { position: relative; height: 14px; font: 600 10.5px/1 "Segoe UI", system-ui, sans-serif; color: #0f172a; }
+  .sb-labels span { position: absolute; top: 0; transform: translateX(-50%); white-space: nowrap; }
+  .sb-labels span:last-child { transform: translateX(-30%); }
+  .sb-bar { display: flex; border: 1.5px solid #0f172a; height: 7px; }
+  .sb-bar i:first-child { background: #0f172a; }
+  .sb-bar i:last-child { background: #fff; border-left: 1.5px solid #0f172a; }
+  body.p-a3 .sb-labels { font-size: 12.5px; height: 16px; }
+  body.p-a3 .sb-bar { height: 9px; }
+  .scale-ratio { background: rgba(255,255,255,.85); color: #0f172a; font: 600 11.5px/1 "Segoe UI", system-ui, sans-serif; padding: 4px 6px; border-radius: 4px; }
+  .north-arrow { background: rgba(255,255,255,.85); border-radius: 8px; padding: 4px 6px 2px; line-height: 0; box-shadow: 0 1px 4px rgba(0,0,0,.2); }
+  body.printing .north-arrow { box-shadow: none; background: rgba(255,255,255,.9); }
+  .print-btn { width: 100%; margin-top: 10px; border: 1px solid #1b64be; background: #eff6ff; color: #1b64be; border-radius: 10px; padding: 9px; font-weight: 700; }
+
+  /* ---------- Print page: size and positions are set by app.js (A4/A3, portrait/landscape, layout) ---------- */
+  #print-head, #print-side, #print-foot, #print-close, #print-frame { display: none; }
+  body.printing { background: #fff; overflow: auto; }
+  html:has(body.printing) { background: #fff; }
+  body.printing > *:not(#map):not(#print-head):not(#print-side):not(#print-foot):not(#print-frame):not(#print-close):not(script):not(style) { display: none !important; }
+  body.printing .topbar, body.printing .fabs, body.printing #layer-mode, body.printing .legend, body.printing #coord-display,
+  body.printing .bottom-nav, body.printing #drawer, body.printing #analysis, body.printing #nav-board, body.printing #nav-chip,
+  body.printing .data-status, body.printing .leaflet-control-zoom, body.printing .leaflet-control-layers { display: none !important; }
+  body.printing #map { position: absolute; inset: auto; border: 1px solid #0f172a; }
+  body.printing #print-head { display: block; position: absolute; border-bottom: 1.5px solid #0f172a; z-index: 1000; padding: 9px 14px 0; box-sizing: border-box; overflow: hidden; background: #fff; }
+  #print-title { font-size: 20px; font-weight: 800; }
+  #print-head.outside { padding: 0 0 4px; border-bottom: 2px solid #0f172a; }
+  #print-sub { font-size: 12px; color: #334155; margin-top: 4px; }
+  body.printing #print-side { display: block; position: absolute; overflow: hidden; font-size: 11px; z-index: 1000; background: #fff; box-sizing: border-box; }
+  #print-side .pcol { display: block; position: static; min-width: 0; }
+  #print-side .p-chart, #print-side .an-table, #print-side .kpis { position: relative; }
+  #print-side .an-table { display: table; width: 100%; }
+  #print-side section { break-inside: avoid; margin-bottom: 8px; }
+  #print-side h4 { margin: 0 0 4px; font-size: 10.5px; text-transform: uppercase; letter-spacing: .4px; color: #475569; }
+  #print-side .lg { margin: 2px 0; font-size: 11px; }
+  #print-side .kpis { gap: 4px; margin: 0; }
+  #print-side .kpi { padding: 5px 7px; }
+  #print-side .kpi b { font-size: 14px; }
+  #print-side .kpi span { font-size: 10px; }
+  #print-side .p-chart { height: 112px; margin-bottom: 22px; }
+  #print-side .p-chart .bars { padding-top: 14px; }
+  #print-side .bar .tip { opacity: 1; font-size: 9.5px; top: -12px; position: relative; order: -1; }
+  #print-side .bar.zero .tip { opacity: 0; }
+  #print-side .bar .yr { font-size: 8.5px; }
+  #print-side .an-table { font-size: 10.5px; }
+  #print-side .an-table td, #print-side .an-table th { padding: 3px 4px; }
+  /* portrait: the side content goes under the map, in columns */
+  body.printing #print-side.wide { display: flex; gap: 22px; align-items: flex-start; }
+  body.printing #print-side.wide .pcol { flex: 1 1 0; }
+  #print-side .pcol > section:last-child { margin-bottom: 0; }
+  /* full page: title and legend are boxes on top of the map */
+  #print-side.overlay { background: rgba(255,255,255,.94); border: 1px solid #0f172a; border-radius: 3px; padding: 8px 12px; }
+  /* A3: everything a bit larger */
+  body.p-a3 #print-title { font-size: 28px; }
+  body.p-a3 #print-sub { font-size: 15px; }
+  body.p-a3 #print-side { font-size: 13.5px; }
+  body.p-a3 #print-side h4 { font-size: 12.5px; }
+  body.p-a3 #print-side .lg, body.p-a3 #print-side .an-table { font-size: 13px; }
+  body.p-a3 #print-side .kpi b { font-size: 18px; }
+  body.p-a3 #print-side .kpi span { font-size: 12px; }
+  body.p-a3 #print-side .p-chart { height: 150px; }
+  body.p-a3 #print-foot { font-size: 11.5px; }
+  body.printing #print-foot { display: block; position: absolute; font-size: 9.5px; color: #1e293b; line-height: 1.45; border: 1.5px solid #0f172a; padding: 6px 10px; box-sizing: border-box; white-space: pre-line; background: #fff; }
+  /* cartographic frame with UTM coordinates */
+  body.printing #print-frame { display: block; position: absolute; border: 2px solid #0f172a; z-index: 1001; pointer-events: none; box-sizing: border-box; }
+  #print-frame .fl { position: absolute; font: 600 9px/1 "Segoe UI", system-ui, sans-serif; color: #0f172a; white-space: nowrap; }
+  #print-frame .fl.v { writing-mode: vertical-rl; }
+  #print-frame .ft { position: absolute; background: #0f172a; }
+  body.p-a3 #print-frame .fl { font-size: 11px; }
+  body.printing #print-close { display: block; position: fixed; right: 16px; top: 16px; z-index: 6000; border: 0; background: #0f172a; color: #fff; border-radius: 10px; padding: 10px 14px; font-weight: 700; }
+  body.printing-nobase .leaflet-container { background: #fff; }   /* white page around Yaoundé */
+  #print-dialog { display: none; position: fixed; inset: 0; z-index: 3000; background: rgba(15,23,42,.45); align-items: center; justify-content: center; padding: 16px; }
+  #print-dialog.open { display: flex; }
+  .pd-card { background: #fff; border-radius: 16px; box-shadow: var(--shadow); width: min(500px, 100%); max-height: 92vh; overflow: auto; padding: 18px 20px; }
+  .pd-card h3 { margin: 0 0 12px; font-size: 17px; }
+  .pd-field { display: block; font-size: 13px; font-weight: 600; margin-bottom: 12px; }
+  .pd-row { display: flex; gap: 10px; }
+  .pd-row .pd-field { flex: 1; }
+  .pd-field select { display: block; width: 100%; margin-top: 6px; border: 1px solid var(--line); border-radius: 10px; padding: 9px 10px; font: inherit; font-weight: 400; background: #fff; }
+  .pd-field textarea { display: block; width: 100%; margin-top: 6px; border: 1px solid var(--line); border-radius: 10px; padding: 9px 10px; font: inherit; font-weight: 400; font-size: 13px; resize: vertical; }
+  .pd-field input { display: block; width: 100%; margin-top: 6px; border: 1px solid var(--line); border-radius: 10px; padding: 9px 10px; font: inherit; font-weight: 400; }
+  .pd-field .linkbtn { padding: 4px 0 0; }
+  .pd-chk { display: flex; align-items: flex-start; gap: 8px; font-size: 14px; margin: 8px 0; }
+  .pd-chk input { margin-top: 3px; }
+  .pd-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+  .pd-actions button { border: 0; border-radius: 10px; padding: 10px 16px; font-weight: 700; }
+  #pd-cancel { background: var(--bg); }
+  #pd-go { background: var(--ink); color: #fff; }
+  body.printing #print-dialog { display: none !important; }
+  @media print {
+    * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+    html, body { height: auto; overflow: visible !important; background: #fff !important; margin: 0 !important; }
+    .leaflet-control-attribution { font-size: 8px !important; background: rgba(255,255,255,.75) !important; }
+    #print-close { display: none !important; }
+  }
+
   /* ---------- Bottom navigation (phones only) ---------- */
   .bottom-nav { display: none; }
 
@@ -208,7 +304,7 @@
     .tabs button { padding: 7px 10px; }
     .register-btn { display: none; }
     #layer-mode { top: calc(var(--top) + 12px); }
-    .fabs { top: calc(var(--top) + 64px); }
+    .fabs { top: calc(var(--top) + 150px); }
     #drawer { left: 0; right: 0; bottom: var(--nav); height: 72vh; border-radius: 18px 18px 0 0; transform: translateY(105%); }
     #drawer.open { transform: none; }
     #analysis { left: 0; right: 0; bottom: var(--nav); height: 72vh; border-radius: 18px 18px 0 0; transform: translateY(105%); }
@@ -277,6 +373,7 @@
   <button id="fab-gps" class="fab" type="button" title="Guidage GPS vers un bâtiment">🧭</button>
   <button class="fab" type="button" title="Registre des permis" data-drawer-toggle>📋</button>
   <button class="fab" type="button" title="Analyse des permis par arrondissement et par année" data-analysis-toggle>📊</button>
+  <button class="fab" type="button" title="Imprimer la carte / enregistrer en PDF" data-print>🖨️</button>
 </div>
 
 <!-- Legend -->
@@ -368,6 +465,7 @@
         <button data-m="density" type="button">Par km²</button>
       </div>
     </div>
+    <button class="print-btn" type="button" data-print>🖨️ Imprimer la carte et l'analyse (PDF)</button>
     <div id="an-kpis" class="kpis"></div>
     <h3 id="an-chart-title">Permis par année</h3>
     <div id="an-chart"></div>
@@ -381,6 +479,74 @@
     </div>
   </div>
 </aside>
+
+<!-- Print page (A4 landscape), shown only while printing -->
+<div id="print-head"><div id="print-title"></div><div id="print-sub"></div></div>
+<aside id="print-side"></aside>
+<div id="print-foot"></div>
+<div id="print-frame"></div>
+<button id="print-close" type="button">✕ Fermer l'aperçu</button>
+
+<!-- Print options -->
+<div id="print-dialog" role="dialog" aria-label="Options d'impression">
+  <div class="pd-card">
+    <h3>🖨️ Imprimer / enregistrer en PDF</h3>
+    <label class="pd-field">Titre de la carte
+      <input id="pd-title" type="text">
+      <button id="pd-reset-title" class="linkbtn" type="button">↺ titre automatique</button>
+    </label>
+    <div class="pd-row">
+      <label class="pd-field">Format
+        <select id="pd-paper"><option value="A4" selected>A4</option><option value="A3">A3</option></select>
+      </label>
+      <label class="pd-field">Orientation
+        <select id="pd-orient"><option value="landscape" selected>Paysage</option><option value="portrait">Portrait</option></select>
+      </label>
+    </div>
+    <label class="pd-field">Mise en page
+      <select id="pd-layout">
+        <option value="standard" selected>Carte + légende et analyse à côté (ou en dessous en portrait)</option>
+        <option value="full">Carte sur toute la page (légende dans un encadré sur la carte)</option>
+      </select>
+    </label>
+    <div class="pd-row">
+      <label class="pd-field">Taille de Yaoundé sur la carte
+        <select id="pd-size">
+          <option value="0.85">Plus petite (85 %)</option>
+          <option value="1" selected>Ajustée au cadre (100 %)</option>
+          <option value="1.15">Plus grande (115 %)</option>
+          <option value="1.3">Très grande (130 %)</option>
+        </select>
+      </label>
+      <label class="pd-field">Position du titre
+        <select id="pd-titlepos">
+          <option value="out" selected>Au-dessus du cadre</option>
+          <option value="in">Dans le cadre, au-dessus de la carte</option>
+        </select>
+      </label>
+    </div>
+    <label class="pd-field">Flèche du nord (coin supérieur droit)
+      <select id="pd-north">
+        <option value="S">Petite</option>
+        <option value="M" selected>Moyenne</option>
+        <option value="L">Grande</option>
+        <option value="XL">Très grande</option>
+      </select>
+    </label>
+    <label class="pd-chk"><input type="checkbox" id="pd-frame" checked> Coordonnées UTM (zone 32N) sur le cadre de la carte</label>
+    <label class="pd-field">Sources (encadré en bas de la page)
+      <textarea id="pd-source" rows="3"></textarea>
+      <button id="pd-reset-source" class="linkbtn" type="button">↺ texte automatique</button>
+    </label>
+    <label class="pd-chk"><input type="checkbox" id="pd-mask" checked> Afficher seulement Yaoundé (l'extérieur de la ville reste blanc)</label>
+    <label class="pd-chk"><input type="checkbox" id="pd-base" checked> Fond de carte (image satellite / OSM)</label>
+    <p class="muted">Dans la fenêtre d'impression, choisissez « Enregistrer au format PDF », échelle 100 % et cochez « Graphiques d'arrière-plan ».</p>
+    <div class="pd-actions">
+      <button id="pd-cancel" type="button">Annuler</button>
+      <button id="pd-go" type="button">🖨️ Imprimer</button>
+    </div>
+  </div>
+</div>
 
 <!-- Bottom navigation (phones) -->
 <nav class="bottom-nav">
@@ -414,6 +580,6 @@
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/proj4js/2.9.0/proj4.js"></script>
 <script src="https://unpkg.com/leaflet-routing-machine@3.2.12/dist/leaflet-routing-machine.js"></script>
-<script src="app.js"></script>
+<script src="app.js?v=15"></script>
 </body>
 </html>
