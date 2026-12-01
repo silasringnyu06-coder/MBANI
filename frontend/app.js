@@ -231,12 +231,11 @@ function vertices(r) {
 
 // ---------- 5. Map, basemaps & overlays ----------
 const map = L.map('map', { zoomControl: false }).setView([3.848, 11.502], 12);
-L.control.zoom({ position: 'bottomright' }).addTo(map);
 
 // Graphic scale in two divisions (black / white), e.g. 0 — 2.5 — 5 km
 const metresPerPixel = () => 40075016.686 * Math.cos(map.getCenter().lat * Math.PI / 180) / Math.pow(2, map.getZoom() + 8);
 const ScaleBar = L.Control.extend({
-  options: { position: 'bottomright', maxWidth: 180 },
+  options: { position: 'bottomright', maxWidth: 120 },
   onAdd(m) {
     this._div = L.DomUtil.create('div', 'scale-bar');
     m.on('zoomend moveend resize', this._update, this);
@@ -244,7 +243,8 @@ const ScaleBar = L.Control.extend({
     return this._div;
   },
   _update() {
-    const mpp = metresPerPixel(), maxHalf = mpp * this.options.maxWidth / 2;
+    const maxW = document.body.classList.contains('printing') ? 180 : this.options.maxWidth;
+    const mpp = metresPerPixel(), maxHalf = mpp * maxW / 2;
     const p = Math.pow(10, Math.floor(Math.log10(maxHalf)));
     const half = [5, 2.5, 2, 1].map(k => k * p).find(v => v <= maxHalf) || p;   // length of one division
     const w = Math.round(half / mpp);                                            // in pixels
@@ -275,12 +275,13 @@ new ScaleRatio().addTo(map);
 
 // North arrow (top-right corner); its width in pixels can be changed (screen default 46 px)
 const NORTH_SIZES = { S: 36, M: 56, L: 80, XL: 110 };
+const NORTH_SCREEN = 34;                                   // small on screen, the print size comes from the dialog
 const NorthArrow = L.Control.extend({
   options: { position: 'topright' },
   onAdd() {
     this._div = L.DomUtil.create('div', 'north-arrow');
     this._div.title = 'Nord';
-    this.setSize(46);
+    this.setSize(NORTH_SCREEN);
     return this._div;
   },
   setSize(w) {
@@ -330,6 +331,28 @@ const quartiersLayer = L.geoJSON(null, {
 });
 
 const layersCtl = L.control.layers(baseLayers, { 'POS Zoning (Yaoundé)': zoningLayer, 'Quartiers (Yaoundé)': quartiersLayer }).addTo(map);
+
+// Right side: only the north arrow and the layers button stay visible; every other tool is in the ⋮ menu
+const ToolRail = L.Control.extend({
+  options: { position: 'topright' },
+  onAdd() {
+    const el = document.querySelector('.fabs');
+    L.DomEvent.disableClickPropagation(el);
+    L.DomEvent.disableScrollPropagation(el);
+    return el;
+  }
+});
+new ToolRail().addTo(map);
+(function toolsMenu() {
+  const el = document.querySelector('.fabs'), btn = $('tools-toggle');
+  const close = () => { el.classList.remove('open'); btn.setAttribute('aria-expanded', 'false'); };
+  btn.addEventListener('click', () => { const o = el.classList.toggle('open'); btn.setAttribute('aria-expanded', String(o)); });
+  el.querySelectorAll('.tools-menu button').forEach(b => b.addEventListener('click', () => { if (!b.hasAttribute('data-keep')) close(); }));
+  document.addEventListener('click', (e) => { if (!el.contains(e.target)) close(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+  $('fab-zin').addEventListener('click', () => map.zoomIn());
+  $('fab-zout').addEventListener('click', () => map.zoomOut());
+})();
 zoningLayer.addTo(map);
 quartiersLayer.addTo(map);
 
@@ -354,7 +377,7 @@ map.on('moveend', refreshOverlays);
 // Live UTM coordinates under the mouse
 map.on('mousemove click', (e) => {
   const [x, y] = toUTM(e.latlng.lng, e.latlng.lat);
-  setHTML('coord-display', `UTM Zone 32N (EPSG:32632) | X: ${x.toFixed(5)} m E | Y: ${y.toFixed(5)} m N`);
+  setHTML('coord-display', `<b>UTM 32N</b> X ${Math.round(x).toLocaleString('fr-FR')} E · Y ${Math.round(y).toLocaleString('fr-FR')} N`);
 });
 
 // ---------- 6. Permit layers & state ----------
@@ -430,7 +453,7 @@ function sortTableBy(col) {
 
 function updateShowAllButton() {
   const b = $('toggleAllGeomBtn');
-  if (b) { b.classList.toggle('active', showingAll); b.innerHTML = showingAll ? '❌ Effacer les Entités' : '🌐 Afficher Toutes les Entités'; }
+  if (b) { b.classList.toggle('active', showingAll); b.innerHTML = showingAll ? '<span>❌</span>Effacer les entités' : '<span>🌐</span>Afficher toutes les entités'; }
 }
 
 // Bounds of what is visible for the current mode (all / parcel / building)
@@ -1440,7 +1463,7 @@ function endPrint() {
   PRINT_ELS.forEach(id => { if (id !== 'map') $(id).removeAttribute('style'); });
   $('map').style.cssText = PRINT_VIEW.mapCss || '';
   $('print-head').className = ''; $('print-side').className = ''; $('print-frame').innerHTML = '';
-  northArrow.setSize(46);
+  northArrow.setSize(NORTH_SCREEN);
   if (PRINT_VIEW.zoomSnap !== undefined) map.options.zoomSnap = PRINT_VIEW.zoomSnap;
   map.attributionControl.setPrefix('<a href="https://leafletjs.com" title="A JavaScript library for interactive maps">Leaflet</a>');
   if (PRINT_VIEW.mask) { map.removeLayer(PRINT_VIEW.mask); PRINT_VIEW.mask = null; }
