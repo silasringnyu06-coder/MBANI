@@ -3,7 +3,7 @@
 //  4. Geometry           5. Map, basemaps & overlays
 //  6. Permit layers      7. Data loading         8. Table & map rendering
 //  9. Details modal     10. Search & tabs       11. Live GPS navigation
-// 12. Start
+// 12. Drawer (register panel) & UI   13. Analysis (permits by district & year)   14. Start
 
 // ---------- 1. Helpers ----------
 const $ = (id) => document.getElementById(id);
@@ -230,7 +230,8 @@ function vertices(r) {
 }
 
 // ---------- 5. Map, basemaps & overlays ----------
-const map = L.map('map').setView([3.848, 11.502], 12);
+const map = L.map('map', { zoomControl: false }).setView([3.848, 11.502], 12);
+L.control.zoom({ position: 'bottomright' }).addTo(map);
 
 const tiles = (url, attribution, opts = {}) => L.tileLayer(url, { maxZoom: 19, attribution, ...opts });
 const google = (lyr) => tiles(`https://mt1.google.com/vt/lyrs=${lyr}&x={x}&y={y}&z={z}`, 'Map data © Google', { maxZoom: 20 });
@@ -269,7 +270,7 @@ const quartiersLayer = L.geoJSON(null, {
   }
 });
 
-L.control.layers(baseLayers, { 'POS Zoning (Yaoundé)': zoningLayer, 'Quartiers (Yaoundé)': quartiersLayer }).addTo(map);
+const layersCtl = L.control.layers(baseLayers, { 'POS Zoning (Yaoundé)': zoningLayer, 'Quartiers (Yaoundé)': quartiersLayer }).addTo(map);
 zoningLayer.addTo(map);
 quartiersLayer.addTo(map);
 
@@ -327,6 +328,7 @@ async function loadBuildingPermit() {
     await enrichWithSpatialArrondissement(globalPermitData);
     renderTableAndMap(globalPermitData);
     setDataStatus(`✅ ${globalPermitData.length} record(s) loaded.`, 'ok');
+    if (analysisOpen()) refreshAnalysis();
     setTimeout(() => setDataStatus(''), 4000);
     refreshOverlays();
   } catch (err) {
@@ -369,7 +371,7 @@ function sortTableBy(col) {
 
 function updateShowAllButton() {
   const b = $('toggleAllGeomBtn');
-  if (b) { b.classList.toggle('active', showingAll); b.innerHTML = showingAll ? '❌ Clear All Features' : '🌐 Show All Parcels & Footprints'; }
+  if (b) { b.classList.toggle('active', showingAll); b.innerHTML = showingAll ? '❌ Effacer les Entités' : '🌐 Afficher Toutes les Entités'; }
 }
 
 // Bounds of what is visible for the current mode (all / parcel / building)
@@ -480,6 +482,7 @@ function renderTableAndMap(data) {
   [layersMap, landMap].forEach(obj => Object.keys(obj).forEach(k => delete obj[k]));
   activeKey = null; showingAll = false;
 
+  updateCount(data ? data.length : 0);
   if (!data || !data.length) { tableMessage('No records found.'); return updateShowAllButton(); }
 
   data.forEach((r) => {
@@ -523,10 +526,10 @@ function renderTableAndMap(data) {
       <td>${arrCell(r)}</td>
       <td>${comp.badgeHTML}</td>
       <td style="white-space:nowrap;">
-        <button class="btn-details" onclick="event.stopPropagation(); togglePermitOnMap('${key}')">👁️ Show/Hide</button>
-        <button class="btn-details" onclick="event.stopPropagation(); showDetails(${idx})">View All</button>
+        <button class="btn-details" title="Afficher / masquer sur la carte" onclick="event.stopPropagation(); togglePermitOnMap('${key}'); peekMap()">👁️ Carte</button>
+        <button class="btn-details btn-dark" onclick="event.stopPropagation(); showDetails(${idx})">Détails</button>
       </td>`;
-    row.onclick = () => focusOnPermit(key);
+    row.onclick = () => { focusOnPermit(key); peekMap(); };
     body.appendChild(row);
   });
 
@@ -824,5 +827,243 @@ on('track-search-input', 'keydown', (e) => { if (e.key === 'Enter') { e.preventD
 on('track-go-btn', 'click', runTracker);
 on('track-stop-btn', 'click', stopTracking);
 
-// ---------- 12. Start ----------
+// ---------- 12. Drawer (register panel) & UI ----------
+// The permit register is hidden in a panel: a bottom sheet on phones, a side panel on computers.
+const drawer = $('drawer');
+const isMobile = () => innerWidth <= 768;
+function updateCount(n) {
+  document.querySelectorAll('.permit-count').forEach(el => { el.textContent = n; el.style.display = n ? '' : 'none'; });
+}
+function setDrawer(open) {
+  if (!drawer) return;
+  if (open) setAnalysis(false);
+  drawer.classList.toggle('open', open);
+  document.body.classList.toggle('drawer-open', open);
+  document.querySelectorAll('[data-drawer-toggle]').forEach(b => b.classList.toggle('on', open));
+  setTimeout(() => map.invalidateSize(), 320);
+}
+const toggleDrawer = () => setDrawer(!drawer.classList.contains('open'));
+// On a phone, selecting a permit closes the sheet so the map is visible
+function peekMap() { if (isMobile()) setDrawer(false); }
+document.querySelectorAll('[data-drawer-toggle]').forEach(b => b.addEventListener('click', toggleDrawer));
+on('drawer-close', 'click', () => setDrawer(false));
+
+// Legend card
+on('legend-toggle', 'click', () => $('legend-card').classList.toggle('open'));
+
+// Bottom navigation (phones) and toolbar shortcuts
+const setNav = (id) => document.querySelectorAll('.bottom-nav button').forEach(b => b.classList.toggle('on', b.id === id));
+on('nav-map', 'click', () => { setDrawer(false); setNav('nav-map'); });
+on('nav-search', 'click', () => { setDrawer(false); setTab(false); setNav('nav-search'); $('search-input').focus(); });
+on('nav-gps', 'click', () => { setDrawer(false); setTab(true); setNav('nav-gps'); $('track-search-input').focus(); });
+on('fab-gps', 'click', () => { setTab(true); $('track-search-input').focus(); });
+on('fab-home', 'click', () => map.setView([3.848, 11.502], 12));
+
+// Escape closes the details window, then the register
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if ($('detail-modal').style.display === 'flex') closeModal(); else { setDrawer(false); setAnalysis(false); }
+});
+
+// ---------- 13. Analysis: permits by district and by year ----------
+// The district of a permit is the one where its parcel lies on the map (map_commune),
+// so the counts do not depend on the district typed in the file.
+// District outlines: server route /api/arrondissements (table "Yaounde" in Supabase),
+// or, as a fallback, data/arrondissements.geojson next to index.html.
+const SEQ = ['#cce3fd', '#84b9f3', '#338ced', '#1b64be', '#0e3d7e'];   // one hue, light -> dark (magnitude)
+const ZERO = '#efefef';                                               // district with no permit
+let districtsGeo = null, districtsTried = false, selDistrict = null, anYear = 'all', anMetric = 'count';
+const analysisPanel = $('analysis');
+const analysisOpen = () => !!(analysisPanel && analysisPanel.classList.contains('open'));
+const districtLayer = L.geoJSON(null);
+layersCtl.addOverlay(districtLayer, 'Analyse : permis par arrondissement');
+
+// Year of a permit: issue date, else date of entry in the database, else commission date
+function permitYear(r) {
+  for (const f of [r.issue_date, r.input_database_date, r.commission_date]) {
+    const m = String(f || '').match(/(19|20)\d{2}/);
+    if (m) return +m[0];
+  }
+  return null;
+}
+
+// District number of a GeoJSON feature, whatever the name of its attribute
+function districtNumber(p) {
+  for (const k of ['arrondissement', 'ARRONDISSEMENT', 'commune', 'COMMUNE', 'nom', 'NOM', 'name', 'NAME', 'ADM3_FR', 'NAME_3']) {
+    if (p[k] !== undefined && p[k] !== null) { const n = detectArrondissement({ arrondissement: p[k] }); if (n) return n; }
+  }
+  for (const v of Object.values(p)) if (typeof v === 'string' && /yaound|yde/i.test(v)) { const n = detectArrondissement({ arrondissement: v }); if (n) return n; }
+  return null;
+}
+
+// Area in km² (shoelace formula on UTM 32N coordinates)
+function ringArea(ring) {
+  const pts = ring.map(p => (isUTM(p[0], p[1]) ? p : toUTM(p[0], p[1])));
+  let a = 0;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) a += (pts[j][0] + pts[i][0]) * (pts[j][1] - pts[i][1]);
+  return Math.abs(a / 2);
+}
+function areaKm2(g) {
+  const polys = !g ? [] : g.type === 'Polygon' ? [g.coordinates] : g.type === 'MultiPolygon' ? g.coordinates : [];
+  return polys.reduce((s, poly) => s + ringArea(poly[0]) - poly.slice(1).reduce((h, r) => h + ringArea(r), 0), 0) / 1e6;
+}
+
+async function loadDistricts() {
+  if (districtsGeo || districtsTried) return districtsGeo;
+  districtsTried = true;
+  let gj = window.ARRONDISSEMENTS || null;
+  for (const url of [`${API_BASE}/api/arrondissements`, 'data/arrondissements.geojson']) {
+    if (gj) break;
+    try { const res = await fetch(url); if (res.ok) gj = await res.json(); } catch (e) {}
+  }
+  if (gj && gj.features) {
+    gj.features.forEach(f => {
+      f.properties = f.properties || {};
+      f.properties.__n = districtNumber(f.properties);
+      f.properties.__km2 = Number(f.properties.area_km2) || areaKm2(f.geometry);   // area from PostGIS when sent
+      f.geometry = toWGS84Geom(f.geometry);
+    });
+    districtsGeo = gj;
+  }
+  return districtsGeo;
+}
+
+// Counts per district (for the selected year) and per year (for the selected district)
+function permitStats() {
+  const byD = {}, byY = {};
+  let total = 0, located = 0;
+  globalPermitData.forEach(r => {
+    const y = permitYear(r), n = detectArrondissement(r);
+    if (anYear === 'all' || String(y) === anYear) {
+      total++;
+      if (n) { located++; byD[n] = (byD[n] || 0) + 1; }
+    }
+    if (!selDistrict || n === selDistrict) { const k = y || 'n.d.'; byY[k] = (byY[k] || 0) + 1; }
+  });
+  return { byD, byY, total, located };
+}
+
+const kmOf = (n) => { const f = districtsGeo && districtsGeo.features.find(x => x.properties.__n === n); return f ? f.properties.__km2 : 0; };
+const metricOf = (stats, n) => { const c = stats.byD[n] || 0; return anMetric === 'density' ? (kmOf(n) ? c / kmOf(n) : 0) : c; };
+const fmt = (v) => anMetric === 'density' ? v.toFixed(2) : String(Math.round(v));
+
+// Five equal classes from 0 to the maximum; a district with no permit stays grey
+function classes(max) {
+  const step = max / 5;
+  return { of: (v) => (v <= 0 || !max ? -1 : Math.min(4, Math.floor(v / step - 1e-9))), step };
+}
+
+function renderDistrictMap(stats) {
+  districtLayer.clearLayers();
+  if (!districtsGeo) return;
+  const vals = districtsGeo.features.map(f => metricOf(stats, f.properties.__n));
+  const max = Math.max(0, ...vals), cl = classes(max);
+  districtLayer.options.style = (f) => {
+    const c = cl.of(metricOf(stats, f.properties.__n)), sel = f.properties.__n && f.properties.__n === selDistrict;
+    return { fillColor: c < 0 ? ZERO : SEQ[c], fillOpacity: .8, color: sel ? '#0f172a' : '#ffffff', weight: sel ? 3.5 : 1.5 };
+  };
+  districtLayer.options.onEachFeature = (f, l) => {
+    const n = f.properties.__n, c = stats.byD[n] || 0, km = f.properties.__km2;
+    l.bindTooltip(`<b>Yaoundé ${n || '?'}</b><br>${c} permis${km ? ` · ${(c / km).toFixed(2)}/km²` : ''}`,
+      { permanent: true, direction: 'center', className: 'dist-label' });
+    l.on('click', () => { selDistrict = selDistrict === n ? null : n; refreshAnalysis(); });
+  };
+  districtLayer.addData(districtsGeo);
+
+  // Map legend (class limits)
+  const unit = anMetric === 'density' ? 'permis / km²' : 'permis';
+  setHTML('an-legend', max ? SEQ.map((col, i) =>
+    `<div class="lg"><span class="sw" style="background:${col}"></span>${fmt(i * cl.step)} – ${fmt((i + 1) * cl.step)} ${unit}</div>`).join('') +
+    `<div class="lg"><span class="sw" style="background:${ZERO};border:1px solid #cbd5e1"></span>Aucun permis</div>` : '<p class="muted">Aucune valeur à cartographier.</p>');
+}
+
+// Permits per year: one series, so one colour and no legend box (the title names it)
+function renderYearChart(stats) {
+  const years = Object.keys(stats.byY).filter(k => k !== 'n.d.').map(Number).sort((a, b) => a - b);
+  const keys = years.length ? Array.from({ length: years[years.length - 1] - years[0] + 1 }, (_, i) => years[0] + i) : [];
+  if (stats.byY['n.d.']) keys.push('n.d.');
+  const max = Math.max(1, ...keys.map(k => stats.byY[k] || 0));
+  setHTML('an-chart-title', `Permis par année${selDistrict ? ` — Yaoundé ${selDistrict}` : ' — toute la ville'}`);
+  setHTML('an-chart', keys.length ? `<div class="bars">${keys.map(k => {
+    const v = stats.byY[k] || 0, on = anYear !== 'all' && String(k) === anYear;
+    return `<button class="bar${on ? ' on' : ''}${anYear !== 'all' && !on ? ' dim' : ''}" data-y="${k}" title="${k} : ${v} permis">
+      <span class="col" style="height:${(v / max) * 100}%"></span><span class="tip">${v}</span><span class="yr">${k}</span></button>`;
+  }).join('')}</div>` : '<p class="muted">Aucune date dans les permis.</p>');
+  document.querySelectorAll('#an-chart .bar').forEach(b => b.onclick = () => {
+    anYear = anYear === b.dataset.y ? 'all' : b.dataset.y; $('an-year').value = anYear; refreshAnalysis();
+  });
+}
+
+// Year selector, key figures and ranking table
+function renderAnalysisText(stats) {
+  const yrs = [...new Set(globalPermitData.map(permitYear).filter(Boolean))].sort();
+  const sel = $('an-year');
+  sel.innerHTML = `<option value="all">Toutes les années</option>` + yrs.map(y => `<option value="${y}">${y}</option>`).join('');
+  sel.value = yrs.map(String).includes(anYear) ? anYear : (anYear = 'all');
+
+  const rows = Object.keys(stats.byD).map(n => ({ n, c: stats.byD[n], km: kmOf(n) }))
+    .sort((a, b) => metricOf(stats, b.n) - metricOf(stats, a.n));
+  const top = rows[0];
+  const peak = Object.entries(stats.byY).filter(([k]) => k !== 'n.d.').sort((a, b) => b[1] - a[1])[0];
+  setHTML('an-kpis', `
+    <div class="kpi"><b>${stats.total}</b><span>permis${anYear !== 'all' ? ' en ' + anYear : ''}</span></div>
+    <div class="kpi"><b>${top ? 'Yaoundé ' + top.n : '—'}</b><span>arrondissement le plus actif</span></div>
+    <div class="kpi"><b>${peak ? peak[0] : '—'}</b><span>année record${peak ? ` (${peak[1]})` : ''}</span></div>
+    <div class="kpi"><b>${stats.total ? Math.round(100 * stats.located / stats.total) : 0}%</b><span>permis localisés</span></div>`);
+  setHTML('an-table', `<thead><tr><th>Arrondissement</th><th>Permis</th><th>%</th><th>/km²</th></tr></thead><tbody>` +
+    (rows.length ? rows.map(r => `<tr data-n="${r.n}" class="${r.n === selDistrict ? 'on' : ''}"><td>Yaoundé ${r.n}</td><td>${r.c}</td>
+      <td>${Math.round(100 * r.c / Math.max(1, stats.located))}</td><td>${r.km ? (r.c / r.km).toFixed(2) : '—'}</td></tr>`).join('')
+      : '<tr><td colspan="4" class="muted">Aucun permis localisé.</td></tr>') + '</tbody>');
+  document.querySelectorAll('#an-table tbody tr[data-n]').forEach(tr => tr.onclick = () => {
+    selDistrict = selDistrict === tr.dataset.n ? null : tr.dataset.n; refreshAnalysis();
+  });
+}
+
+async function refreshAnalysis() {
+  await loadDistricts();
+  const stats = permitStats();
+  renderAnalysisText(stats);
+  renderYearChart(stats);
+  renderDistrictMap(stats);
+  $('an-missing').style.display = districtsGeo ? 'none' : 'block';
+}
+
+function setAnalysis(open) {
+  if (!analysisPanel) return;
+  if (open) setDrawer(false);
+  analysisPanel.classList.toggle('open', open);
+  document.body.classList.toggle('analysis-open', open);
+  document.querySelectorAll('[data-analysis-toggle]').forEach(b => b.classList.toggle('on', open));
+  if (open) {
+    districtLayer.addTo(map);
+    refreshAnalysis().then(() => { if (districtsGeo && districtLayer.getLayers().length) map.fitBounds(districtLayer.getBounds(), { padding: [20, 20] }); });
+  } else map.removeLayer(districtLayer);
+  setTimeout(() => map.invalidateSize(), 320);
+}
+document.querySelectorAll('[data-analysis-toggle]').forEach(b => b.addEventListener('click', () => setAnalysis(!analysisOpen())));
+on('analysis-close', 'click', () => setAnalysis(false));
+on('an-year', 'change', (e) => { anYear = e.target.value; refreshAnalysis(); });
+document.querySelectorAll('#an-metric button').forEach(b => b.onclick = () => {
+  anMetric = b.dataset.m;
+  document.querySelectorAll('#an-metric button').forEach(x => x.classList.toggle('on', x === b));
+  refreshAnalysis();
+});
+on('an-reset', 'click', () => { selDistrict = null; anYear = 'all'; refreshAnalysis(); });
+
+// District boundaries as a normal map layer (always available, independent of the analysis)
+const districtBoundsLayer = L.geoJSON(null, {
+  style: { color: '#7c2d12', weight: 2.5, opacity: .9, fill: false, dashArray: '8 5' },
+  onEachFeature: (f, l) => {
+    const p = f.properties || {};
+    l.bindPopup(infoPopup(`<h4 style="margin:0 0 5px;color:#7c2d12;">${p.nom || 'Yaoundé ' + (p.__n || '?')}</h4>`,
+      [['Superficie', p.__km2 ? ` ${p.__km2.toFixed(2)} km²` : ' N/A']]));
+    l.bindTooltip(p.nom || `Yaoundé ${p.__n || '?'}`, { permanent: true, direction: 'center', className: 'dist-name' });
+  }
+});
+layersCtl.addOverlay(districtBoundsLayer, 'Arrondissements (Yaoundé)');
+districtBoundsLayer.addTo(map);
+loadDistricts().then(gj => { if (gj) districtBoundsLayer.addData(gj); });
+
+// ---------- 14. Start ----------
+setTab(false);
 loadBuildingPermit();
