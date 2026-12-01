@@ -144,7 +144,7 @@
   .an-body { flex: 1; overflow: auto; padding: 12px 16px 18px; }
   .an-body h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .4px; color: var(--muted); margin: 18px 0 8px; }
   .an-controls { display: flex; gap: 8px; align-items: center; }
-  .an-controls select { flex: 1; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; font: inherit; background: var(--bg); }
+  .an-controls select { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; font: inherit; background: var(--bg); }
   .seg2 { display: flex; background: #e2e8f0; border-radius: 999px; padding: 3px; }
   .seg2 button { border: 0; background: transparent; border-radius: 999px; padding: 6px 11px; font-size: 13px; font-weight: 600; color: var(--muted); }
   .seg2 button.on { background: var(--ink); color: #fff; }
@@ -163,6 +163,11 @@
   .bar:hover .tip, .bar.on .tip { opacity: 1; }
   .bar .yr { position: absolute; bottom: -18px; font-size: 10.5px; color: var(--muted); white-space: nowrap; }
   #an-chart { margin-bottom: 26px; }
+  .an-sub { margin-top: 8px; flex-wrap: wrap; }
+  .bars.months { gap: 3px; }
+  .bars.months .bar { min-width: 0; }
+  .bars.months .bar .yr { font-size: 9.5px; }
+  .linkbtn { border: 0; background: none; color: #1b64be; font-weight: 600; font-size: 12px; text-transform: none; letter-spacing: 0; padding: 0 0 0 6px; }
   .an-table { width: 100%; border-collapse: collapse; font-size: 13px; }
   .an-table th { text-align: left; font-size: 11px; text-transform: uppercase; color: var(--muted); border-bottom: 1px solid var(--line); padding: 6px; }
   .an-table td { padding: 7px 6px; border-bottom: 1px solid var(--line); cursor: pointer; }
@@ -343,17 +348,25 @@
 <aside id="analysis" aria-label="Analyse des permis">
   <div class="handle"></div>
   <div class="drawer-head">
-    <h2>Analyse des permis <small>Par arrondissement et par année · cliquez un arrondissement ou une année</small></h2>
+    <h2>Analyse des permis <small>Par arrondissement, par année et par mois · cliquez un arrondissement, une année ou un mois</small></h2>
     <button id="analysis-close" type="button" title="Fermer">✕</button>
   </div>
   <div class="an-body">
     <div class="an-controls">
       <select id="an-year"><option value="all">Toutes les années</option></select>
+      <select id="an-month" style="display:none"><option value="all">Tous les mois</option></select>
+      <button id="an-reset" class="btn-details" type="button" title="Effacer la sélection">↺</button>
+    </div>
+    <div class="an-controls an-sub">
+      <span class="muted">Date :</span>
+      <div id="an-date" class="seg2">
+        <button data-d="issue" class="on" type="button" title="Date de délivrance du permis">Délivrance</button>
+        <button data-d="input" type="button" title="Date de saisie dans la base de données">Saisie</button>
+      </div>
       <div id="an-metric" class="seg2">
         <button data-m="count" class="on" type="button">Nombre</button>
         <button data-m="density" type="button">Par km²</button>
       </div>
-      <button id="an-reset" class="btn-details" type="button" title="Effacer la sélection">↺</button>
     </div>
     <div id="an-kpis" class="kpis"></div>
     <h3 id="an-chart-title">Permis par année</h3>
