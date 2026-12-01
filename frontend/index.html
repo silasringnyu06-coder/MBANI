@@ -324,6 +324,46 @@
     .register-btn.alt { display: none; }
     .bottom-nav .permit-count { position: absolute; top: 6px; left: 55%; background: var(--brand); color: #fff; }
   }
+
+  /* ---------- Clean screen (v17): north arrow + layers visible, all other tools in the ⋮ menu ---------- */
+  .fabs, body.analysis-open .fabs { position: relative; top: auto !important; right: auto !important; display: block; gap: 0; }
+  .fab { width: 46px; height: 46px; border-radius: 12px; font-size: 22px; font-weight: 700; }
+  #tools-toggle { line-height: 1; }
+  .fabs.open #tools-toggle { background: var(--ink); color: #fff; }
+  .tools-menu { display: none; position: absolute; right: 0; top: 54px; min-width: 220px; background: var(--card); border-radius: 12px; box-shadow: var(--shadow); padding: 6px; }
+  .fabs.open .tools-menu { display: block; }
+  .tools-menu button { display: flex; align-items: center; gap: 10px; width: 100%; border: 0; background: transparent; border-radius: 8px; padding: 9px 10px; font-size: 14px; font-weight: 600; color: var(--ink); text-align: left; white-space: nowrap; }
+  .tools-menu button span { width: 22px; text-align: center; font-size: 17px; }
+  .tools-menu button:hover { background: #f1f5f9; }
+  .tools-menu #fab-zout { border-bottom: 1px solid var(--line); border-radius: 8px 8px 0 0; margin-bottom: 4px; }
+  #toggleAllGeomBtn, #toggleAllGeomBtn.active { font-size: 14px; }
+  #toggleAllGeomBtn::before, #toggleAllGeomBtn.active::before { content: none; }
+  #toggleAllGeomBtn.active { background: #fee2e2; color: #991b1b; }
+  .leaflet-right .leaflet-control { margin-right: 12px; }
+  .leaflet-top .leaflet-control { margin-top: 10px; }
+  .leaflet-control-layers-toggle { width: 46px !important; height: 46px !important; }
+  .north-arrow { background: rgba(255,255,255,.85); border-radius: 12px; padding: 4px 6px 2px; box-shadow: var(--shadow); }
+  body.printing .north-arrow { box-shadow: none; background: rgba(255,255,255,.9); }
+  #layer-mode { padding: 3px; }
+  #layer-mode button { padding: 5px 11px; font-size: 12px; }
+  /* scale ratio + bar read as one small box */
+  .leaflet-bottom.leaflet-right .scale-ratio { margin-bottom: 0; border-radius: 4px 4px 0 0; padding: 3px 6px 0; text-align: right; }
+  .leaflet-bottom.leaflet-right .scale-bar { margin-top: 0; border-radius: 4px 0 4px 4px; padding: 2px 18px 4px 8px; }
+  body:not(.printing) .scale-ratio { font-size: 10.5px; }
+  .leaflet-control-attribution { font-size: 9px !important; background: rgba(255,255,255,.6) !important; }
+  /* coordinates: small, bottom-left, out of the way */
+  #coord-display { left: 12px; transform: none; bottom: 6px; font-size: 11px; padding: 4px 8px; background: rgba(15,23,42,.6); border-radius: 6px; }
+  .legend { bottom: calc(var(--nav) + 36px); left: 12px; }
+  #legend-toggle { padding: 7px 12px; font-size: 13px; }
+  @media (min-width: 769px) {
+    body.drawer-open #coord-display { left: calc(min(780px, 62vw) + 12px); }
+    body.analysis-open #coord-display { left: 12px; }
+    body.analysis-open:not(.printing) .leaflet-right { right: min(420px, 40vw); }
+  }
+  @media (max-width: 768px) {
+    #coord-display { bottom: calc(var(--nav) + 6px); }
+    .legend { bottom: calc(var(--nav) + 36px); }
+  }
 </style>
 </head>
 <body>
@@ -368,12 +408,15 @@
 
 <!-- Floating tools -->
 <div class="fabs">
-  <button id="fab-home" class="fab" type="button" title="Recentrer sur Yaoundé">⌂</button>
-  <button id="toggleAllGeomBtn" class="fab" type="button" title="Afficher / effacer toutes les parcelles et emprises" onclick="toggleAllPermitsOnMap()">🌐 Afficher Toutes les Entités</button>
-  <button id="fab-gps" class="fab" type="button" title="Guidage GPS vers un bâtiment">🧭</button>
-  <button class="fab" type="button" title="Registre des permis" data-drawer-toggle>📋</button>
-  <button class="fab" type="button" title="Analyse des permis par arrondissement et par année" data-analysis-toggle>📊</button>
-  <button class="fab" type="button" title="Imprimer la carte / enregistrer en PDF" data-print>🖨️</button>
+  <button id="tools-toggle" class="fab" type="button" title="Outils de la carte" aria-haspopup="true" aria-expanded="false">⋮</button>
+  <div class="tools-menu" role="menu">
+    <button id="fab-zin" type="button" data-keep><span>＋</span>Zoom avant</button>
+    <button id="fab-zout" type="button" data-keep><span>－</span>Zoom arrière</button>
+    <button id="fab-home" type="button"><span>⌂</span>Recentrer sur Yaoundé</button>
+    <button id="toggleAllGeomBtn" type="button" onclick="toggleAllPermitsOnMap()"><span>🌐</span>Afficher toutes les entités</button>
+    <button id="fab-gps" type="button"><span>🧭</span>Guidage GPS</button>
+    <button type="button" data-print><span>🖨️</span>Imprimer / PDF</button>
+  </div>
 </div>
 
 <!-- Legend -->
@@ -397,7 +440,7 @@
   <button id="legend-toggle" type="button">Légende ▴</button>
 </div>
 
-<div id="coord-display">UTM Zone 32N (EPSG:32632) | Déplacez la souris ou appuyez sur la carte</div>
+<div id="coord-display"><b>UTM 32N</b> Survolez la carte</div>
 <div id="data-status" class="data-status"></div>
 
 <!-- Permit register (hidden until opened) -->
@@ -580,6 +623,6 @@
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/proj4js/2.9.0/proj4.js"></script>
 <script src="https://unpkg.com/leaflet-routing-machine@3.2.12/dist/leaflet-routing-machine.js"></script>
-<script src="app.js?v=15"></script>
+<script src="app.js?v=17"></script>
 </body>
 </html>
