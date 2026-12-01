@@ -273,6 +273,72 @@ app.get('/api/quartiers/bbox', async (req, res) => {
   }
 });
 
+// =====================================================================
+// DISTRICTS (ARRONDISSEMENTS): the 7 districts of Yaoundé
+// Table "Yaounde" in Supabase: id, geom (MultiPolygon, EPSG:32632), "ARRODISSEM" ('Yaoundé 1'...)
+// Only 7 polygons, so the whole layer is sent at once (no bbox), simplified to 5 m
+// to keep the GeoJSON light. If the table is not in the local database,
+// queryWithLocalFirst reads it from Supabase automatically.
+// =====================================================================
+app.get('/api/arrondissements', async (req, res) => {
+  try {
+    const query = `
+      SELECT
+        id,
+        "ARRODISSEM" AS nom,
+        ROUND((ST_Area(ST_Transform(geom, 32632)) / 1e6)::numeric, 2) AS area_km2,
+        ST_AsGeoJSON(ST_Transform(ST_SimplifyPreserveTopology(ST_Transform(geom, 32632), 5), 4326), 6)::json AS geometry
+      FROM "Yaounde"
+      ORDER BY "ARRODISSEM";
+    `;
+
+    const result = await queryWithLocalFirst(query);
+
+    const features = result.rows.map(row => ({
+      type: 'Feature',
+      geometry: typeof row.geometry === 'string' ? JSON.parse(row.geometry) : row.geometry,
+      properties: {
+        id: row.id,
+        nom: row.nom || 'N/A',
+        area_km2: row.area_km2 !== null ? Number(row.area_km2) : null
+      }
+    }));
+
+    res.set('Cache-Control', 'public, max-age=3600'); // the district limits rarely change
+    res.json({ type: 'FeatureCollection', features });
+  } catch (err) {
+    console.error('Arrondissements Query Error:', err.message);
+    res.status(500).json({ error: 'Failed to fetch arrondissements data', details: err.message });
+  }
+});
+
+// Statistics: number of building permits per district and per year (spatial join, not the typed district)
+// The district of a permit is the district polygon that contains a point inside its parcel.
+// The year is the issue date, or the date of entry in the database when the permit has no issue date.
+app.get('/api/stats/permits-by-district-year', async (req, res) => {
+  try {
+    const query = `
+      SELECT
+        COALESCE(y."ARRODISSEM", 'Non localisé') AS arrondissement,
+        EXTRACT(YEAR FROM COALESCE(bp.issue_date, bp.input_database_date))::int AS annee,
+        COUNT(*)::int AS permis
+      FROM permis_construire bp
+      JOIN parcelle pa ON pa.parcelle_id = bp.parcelle_id
+      LEFT JOIN "Yaounde" y
+        ON ST_Intersects(ST_Transform(y.geom, 32632), ST_PointOnSurface(ST_Transform(pa.geom, 32632)))
+      GROUP BY 1, 2
+      ORDER BY 1, 2;
+    `;
+
+    // Both tables must be in the same database: the cloud one holds "Yaounde"
+    const result = await db.cloudQuery(query);
+    res.json(result.rows);
+  } catch (err) {
+    console.error('Permit Statistics Error:', err.message);
+    res.status(500).json({ error: 'Failed to compute permit statistics', details: err.message });
+  }
+});
+
 // Parcelles BBox: groups all building permits of each parcel into an array
 app.get('/api/parcelles/bbox', async (req, res) => {
   const { minLng, minLat, maxLng, maxLat } = req.query;
