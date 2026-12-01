@@ -872,20 +872,35 @@ document.addEventListener('keydown', (e) => {
 // or, as a fallback, data/arrondissements.geojson next to index.html.
 const SEQ = ['#cce3fd', '#84b9f3', '#338ced', '#1b64be', '#0e3d7e'];   // one hue, light -> dark (magnitude)
 const ZERO = '#efefef';                                               // district with no permit
-let districtsGeo = null, districtsTried = false, selDistrict = null, anYear = 'all', anMetric = 'count';
+let districtsGeo = null, districtsTried = false, selDistrict = null, anYear = 'all', anMonth = 'all', anMetric = 'count', anDateBasis = 'issue';
+const MONTHS = ['janv.', 'févr.', 'mars', 'avr.', 'mai', 'juin', 'juil.', 'août', 'sept.', 'oct.', 'nov.', 'déc.'];
+const MONTHS_FULL = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'];
 const analysisPanel = $('analysis');
 const analysisOpen = () => !!(analysisPanel && analysisPanel.classList.contains('open'));
 const districtLayer = L.geoJSON(null);
 layersCtl.addOverlay(districtLayer, 'Analyse : permis par arrondissement');
 
-// Year of a permit: issue date, else date of entry in the database, else commission date
-function permitYear(r) {
-  for (const f of [r.issue_date, r.input_database_date, r.commission_date]) {
-    const m = String(f || '').match(/(19|20)\d{2}/);
-    if (m) return +m[0];
-  }
+// Date of a permit used by the analysis: issue date ("Délivrance") or date of entry in the database ("Saisie"),
+// the other date being used when the first one is empty. Returns { y, m } with m from 1 to 12.
+function parseDay(v) {
+  if (!v) return null;
+  const s = String(v);
+  // Full timestamps ("2025-03-31T23:00:00.000Z") are read in local time, so a DATE sent by the
+  // server is not moved to the previous day (and month, or year) by the time zone
+  if (s.includes('T')) { const d = new Date(s); if (!isNaN(d)) return { y: d.getFullYear(), m: d.getMonth() + 1 }; }
+  const m = s.match(/((?:19|20)\d{2})-(\d{1,2})/);
+  if (m) return { y: +m[1], m: +m[2] };
+  const y = s.match(/(19|20)\d{2}/);
+  return y ? { y: +y[0], m: null } : null;
+}
+function permitDate(r) {
+  const order = anDateBasis === 'input'
+    ? [r.input_database_date, r.issue_date, r.commission_date]
+    : [r.issue_date, r.input_database_date, r.commission_date];
+  for (const f of order) { const d = parseDay(f); if (d) return d; }
   return null;
 }
+const permitYear = (r) => { const d = permitDate(r); return d ? d.y : null; };
 
 // District number of a GeoJSON feature, whatever the name of its attribute
 function districtNumber(p) {
@@ -928,29 +943,44 @@ async function loadDistricts() {
   return districtsGeo;
 }
 
-// Counts per district (for the selected year) and per year (for the selected district)
+// Counts per district (for the selected year and month), per year and per month (for the selected district)
 function permitStats() {
-  const byD = {}, byY = {};
+  const byD = {}, byY = {}, byM = {};
   let total = 0, located = 0;
   globalPermitData.forEach(r => {
-    const y = permitYear(r), n = detectArrondissement(r);
-    if (anYear === 'all' || String(y) === anYear) {
+    const d = permitDate(r), y = d ? d.y : null, mo = d ? d.m : null, n = detectArrondissement(r);
+    const inYear = anYear === 'all' || String(y) === anYear;
+    const inMonth = anMonth === 'all' || String(mo) === anMonth;
+    if (inYear && inMonth) {
       total++;
       if (n) { located++; byD[n] = (byD[n] || 0) + 1; }
     }
-    if (!selDistrict || n === selDistrict) { const k = y || 'n.d.'; byY[k] = (byY[k] || 0) + 1; }
+    if (!selDistrict || n === selDistrict) {
+      const k = y || 'n.d.'; byY[k] = (byY[k] || 0) + 1;
+      if (anYear !== 'all' && inYear) { const km = mo || 'n.d.'; byM[km] = (byM[km] || 0) + 1; }
+    }
   });
-  return { byD, byY, total, located };
+  return { byD, byY, byM, total, located };
 }
+// Words for the selected period, e.g. "en mars 2025" or "en 2025"
+const periodText = () => anYear === 'all' ? '' : anMonth === 'all' ? ` en ${anYear}` : ` en ${MONTHS_FULL[anMonth - 1]} ${anYear}`;
 
 const kmOf = (n) => { const f = districtsGeo && districtsGeo.features.find(x => x.properties.__n === n); return f ? f.properties.__km2 : 0; };
 const metricOf = (stats, n) => { const c = stats.byD[n] || 0; return anMetric === 'density' ? (kmOf(n) ? c / kmOf(n) : 0) : c; };
 const fmt = (v) => anMetric === 'density' ? v.toFixed(2) : String(Math.round(v));
 
-// Five equal classes from 0 to the maximum; a district with no permit stays grey
+// Up to five classes from 0 to the maximum; a district with no permit stays grey.
+// Counts use whole-number classes (1, 2, 3… or 1–2, 3–4…); densities use equal intervals.
 function classes(max) {
+  if (anMetric === 'count') {
+    const step = Math.max(1, Math.ceil(max / 5)), k = Math.max(1, Math.ceil(max / step));
+    const colour = (i) => SEQ[k === 1 ? 4 : Math.round(i * 4 / (k - 1))];
+    const label = (i) => { const a = i * step + 1, b = Math.min(max, (i + 1) * step); return a === b ? `${a}` : `${a} – ${b}`; };
+    return { k, of: (v) => (v <= 0 ? -1 : Math.min(k - 1, Math.floor((v - 1) / step))), colour, label };
+  }
   const step = max / 5;
-  return { of: (v) => (v <= 0 || !max ? -1 : Math.min(4, Math.floor(v / step - 1e-9))), step };
+  return { k: 5, of: (v) => (v <= 0 || !max ? -1 : Math.min(4, Math.floor(v / step - 1e-9))), colour: (i) => SEQ[i],
+    label: (i) => `${(i * step).toFixed(2)} – ${((i + 1) * step).toFixed(2)}` };
 }
 
 function renderDistrictMap(stats) {
@@ -960,7 +990,7 @@ function renderDistrictMap(stats) {
   const max = Math.max(0, ...vals), cl = classes(max);
   districtLayer.options.style = (f) => {
     const c = cl.of(metricOf(stats, f.properties.__n)), sel = f.properties.__n && f.properties.__n === selDistrict;
-    return { fillColor: c < 0 ? ZERO : SEQ[c], fillOpacity: .8, color: sel ? '#0f172a' : '#ffffff', weight: sel ? 3.5 : 1.5 };
+    return { fillColor: c < 0 ? ZERO : cl.colour(c), fillOpacity: .8, color: sel ? '#0f172a' : '#ffffff', weight: sel ? 3.5 : 1.5 };
   };
   districtLayer.options.onEachFeature = (f, l) => {
     const n = f.properties.__n, c = stats.byD[n] || 0, km = f.properties.__km2;
@@ -972,26 +1002,44 @@ function renderDistrictMap(stats) {
 
   // Map legend (class limits)
   const unit = anMetric === 'density' ? 'permis / km²' : 'permis';
-  setHTML('an-legend', max ? SEQ.map((col, i) =>
-    `<div class="lg"><span class="sw" style="background:${col}"></span>${fmt(i * cl.step)} – ${fmt((i + 1) * cl.step)} ${unit}</div>`).join('') +
+  setHTML('an-legend', max ? Array.from({ length: cl.k }, (_, i) =>
+    `<div class="lg"><span class="sw" style="background:${cl.colour(i)}"></span>${cl.label(i)} ${unit}</div>`).join('') +
     `<div class="lg"><span class="sw" style="background:${ZERO};border:1px solid #cbd5e1"></span>Aucun permis</div>` : '<p class="muted">Aucune valeur à cartographier.</p>');
 }
 
-// Permits per year: one series, so one colour and no legend box (the title names it)
+// Permits per year, or per month once a year is chosen.
+// One series, so one colour and no legend box (the title names it).
 function renderYearChart(stats) {
-  const years = Object.keys(stats.byY).filter(k => k !== 'n.d.').map(Number).sort((a, b) => a - b);
-  const keys = years.length ? Array.from({ length: years[years.length - 1] - years[0] + 1 }, (_, i) => years[0] + i) : [];
-  if (stats.byY['n.d.']) keys.push('n.d.');
-  const max = Math.max(1, ...keys.map(k => stats.byY[k] || 0));
-  setHTML('an-chart-title', `Permis par année${selDistrict ? ` — Yaoundé ${selDistrict}` : ' — toute la ville'}`);
-  setHTML('an-chart', keys.length ? `<div class="bars">${keys.map(k => {
-    const v = stats.byY[k] || 0, on = anYear !== 'all' && String(k) === anYear;
-    return `<button class="bar${on ? ' on' : ''}${anYear !== 'all' && !on ? ' dim' : ''}" data-y="${k}" title="${k} : ${v} permis">
-      <span class="col" style="height:${(v / max) * 100}%"></span><span class="tip">${v}</span><span class="yr">${k}</span></button>`;
+  const where = selDistrict ? ` — Yaoundé ${selDistrict}` : ' — toute la ville';
+  const monthly = anYear !== 'all';
+  let keys, data, label, sel;
+  if (monthly) {
+    keys = Array.from({ length: 12 }, (_, i) => i + 1);
+    if (stats.byM['n.d.']) keys.push('n.d.');
+    data = stats.byM; label = (k) => (k === 'n.d.' ? 'n.d.' : MONTHS[k - 1]); sel = anMonth;
+    setHTML('an-chart-title', `Permis par mois — ${anYear}${where} <button id="an-back" class="linkbtn" type="button">← toutes les années</button>`);
+  } else {
+    const years = Object.keys(stats.byY).filter(k => k !== 'n.d.').map(Number).sort((a, b) => a - b);
+    keys = years.length ? Array.from({ length: years[years.length - 1] - years[0] + 1 }, (_, i) => years[0] + i) : [];
+    if (stats.byY['n.d.']) keys.push('n.d.');
+    data = stats.byY; label = (k) => k; sel = 'all';
+    setHTML('an-chart-title', `Permis par année${where}`);
+  }
+  const max = Math.max(1, ...keys.map(k => data[k] || 0));
+  setHTML('an-chart', keys.length ? `<div class="bars${monthly ? ' months' : ''}">${keys.map(k => {
+    const v = data[k] || 0, on = sel !== 'all' && String(k) === sel;
+    const name = monthly && k !== 'n.d.' ? `${MONTHS_FULL[k - 1]} ${anYear}` : k;
+    return `<button class="bar${on ? ' on' : ''}${sel !== 'all' && !on ? ' dim' : ''}" data-k="${k}" title="${name} : ${v} permis">
+      <span class="col" style="height:${(v / max) * 100}%"></span><span class="tip">${v}</span><span class="yr">${label(k)}</span></button>`;
   }).join('')}</div>` : '<p class="muted">Aucune date dans les permis.</p>');
   document.querySelectorAll('#an-chart .bar').forEach(b => b.onclick = () => {
-    anYear = anYear === b.dataset.y ? 'all' : b.dataset.y; $('an-year').value = anYear; refreshAnalysis();
+    const k = b.dataset.k;
+    if (k === 'n.d.') return;
+    if (monthly) anMonth = anMonth === k ? 'all' : k;          // click a month: filter on that month
+    else { anYear = k; anMonth = 'all'; }                        // click a year: open its 12 months
+    refreshAnalysis();
   });
+  on('an-back', 'click', () => { anYear = 'all'; anMonth = 'all'; refreshAnalysis(); });
 }
 
 // Year selector, key figures and ranking table
@@ -1000,15 +1048,24 @@ function renderAnalysisText(stats) {
   const sel = $('an-year');
   sel.innerHTML = `<option value="all">Toutes les années</option>` + yrs.map(y => `<option value="${y}">${y}</option>`).join('');
   sel.value = yrs.map(String).includes(anYear) ? anYear : (anYear = 'all');
+  // Month selector: only when a year is chosen
+  const ms = $('an-month');
+  if (anYear === 'all') anMonth = 'all';
+  ms.style.display = anYear === 'all' ? 'none' : '';
+  ms.innerHTML = `<option value="all">Tous les mois</option>` + MONTHS_FULL.map((m, i) => `<option value="${i + 1}">${m[0].toUpperCase() + m.slice(1)}</option>`).join('');
+  ms.value = anMonth;
 
   const rows = Object.keys(stats.byD).map(n => ({ n, c: stats.byD[n], km: kmOf(n) }))
     .sort((a, b) => metricOf(stats, b.n) - metricOf(stats, a.n));
   const top = rows[0];
-  const peak = Object.entries(stats.byY).filter(([k]) => k !== 'n.d.').sort((a, b) => b[1] - a[1])[0];
+  // Record year, or record month of the chosen year
+  const src = anYear === 'all' ? stats.byY : stats.byM;
+  const peak = Object.entries(src).filter(([k]) => k !== 'n.d.').sort((a, b) => b[1] - a[1])[0];
+  const peakName = !peak ? '—' : anYear === 'all' ? peak[0] : MONTHS_FULL[peak[0] - 1];
   setHTML('an-kpis', `
-    <div class="kpi"><b>${stats.total}</b><span>permis${anYear !== 'all' ? ' en ' + anYear : ''}</span></div>
+    <div class="kpi"><b>${stats.total}</b><span>permis${periodText()}</span></div>
     <div class="kpi"><b>${top ? 'Yaoundé ' + top.n : '—'}</b><span>arrondissement le plus actif</span></div>
-    <div class="kpi"><b>${peak ? peak[0] : '—'}</b><span>année record${peak ? ` (${peak[1]})` : ''}</span></div>
+    <div class="kpi"><b>${peakName}</b><span>${anYear === 'all' ? 'année record' : 'mois record ' + anYear}${peak ? ` (${peak[1]})` : ''}</span></div>
     <div class="kpi"><b>${stats.total ? Math.round(100 * stats.located / stats.total) : 0}%</b><span>permis localisés</span></div>`);
   setHTML('an-table', `<thead><tr><th>Arrondissement</th><th>Permis</th><th>%</th><th>/km²</th></tr></thead><tbody>` +
     (rows.length ? rows.map(r => `<tr data-n="${r.n}" class="${r.n === selDistrict ? 'on' : ''}"><td>Yaoundé ${r.n}</td><td>${r.c}</td>
@@ -1042,13 +1099,19 @@ function setAnalysis(open) {
 }
 document.querySelectorAll('[data-analysis-toggle]').forEach(b => b.addEventListener('click', () => setAnalysis(!analysisOpen())));
 on('analysis-close', 'click', () => setAnalysis(false));
-on('an-year', 'change', (e) => { anYear = e.target.value; refreshAnalysis(); });
+on('an-year', 'change', (e) => { anYear = e.target.value; anMonth = 'all'; refreshAnalysis(); });
+on('an-month', 'change', (e) => { anMonth = e.target.value; refreshAnalysis(); });
+document.querySelectorAll('#an-date button').forEach(b => b.onclick = () => {
+  anDateBasis = b.dataset.d;
+  document.querySelectorAll('#an-date button').forEach(x => x.classList.toggle('on', x === b));
+  refreshAnalysis();
+});
 document.querySelectorAll('#an-metric button').forEach(b => b.onclick = () => {
   anMetric = b.dataset.m;
   document.querySelectorAll('#an-metric button').forEach(x => x.classList.toggle('on', x === b));
   refreshAnalysis();
 });
-on('an-reset', 'click', () => { selDistrict = null; anYear = 'all'; refreshAnalysis(); });
+on('an-reset', 'click', () => { selDistrict = null; anYear = 'all'; anMonth = 'all'; refreshAnalysis(); });
 
 // District boundaries as a normal map layer (always available, independent of the analysis)
 const districtBoundsLayer = L.geoJSON(null, {
