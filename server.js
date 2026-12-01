@@ -312,7 +312,8 @@ app.get('/api/arrondissements', async (req, res) => {
   }
 });
 
-// Statistics: number of building permits per district and per year (spatial join, not the typed district)
+// Statistics: number of building permits per district, per year and per month (spatial join, not the typed district)
+// Optional filter: /api/stats/permits-by-district-year?year=2025
 // The district of a permit is the district polygon that contains a point inside its parcel.
 // The year is the issue date, or the date of entry in the database when the permit has no issue date.
 app.get('/api/stats/permits-by-district-year', async (req, res) => {
@@ -321,17 +322,20 @@ app.get('/api/stats/permits-by-district-year', async (req, res) => {
       SELECT
         COALESCE(y."ARRODISSEM", 'Non localisé') AS arrondissement,
         EXTRACT(YEAR FROM COALESCE(bp.issue_date, bp.input_database_date))::int AS annee,
+        EXTRACT(MONTH FROM COALESCE(bp.issue_date, bp.input_database_date))::int AS mois,
         COUNT(*)::int AS permis
       FROM permis_construire bp
       JOIN parcelle pa ON pa.parcelle_id = bp.parcelle_id
       LEFT JOIN "Yaounde" y
         ON ST_Intersects(ST_Transform(y.geom, 32632), ST_PointOnSurface(ST_Transform(pa.geom, 32632)))
-      GROUP BY 1, 2
-      ORDER BY 1, 2;
+      WHERE $1::int IS NULL OR EXTRACT(YEAR FROM COALESCE(bp.issue_date, bp.input_database_date)) = $1::int
+      GROUP BY 1, 2, 3
+      ORDER BY 1, 2, 3;
     `;
 
+    const year = parseInt(req.query.year, 10);
     // Both tables must be in the same database: the cloud one holds "Yaounde"
-    const result = await db.cloudQuery(query);
+    const result = await db.cloudQuery(query, [Number.isInteger(year) ? year : null]);
     res.json(result.rows);
   } catch (err) {
     console.error('Permit Statistics Error:', err.message);
