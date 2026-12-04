@@ -539,6 +539,26 @@
       <button id="pd-reset-title" class="linkbtn" type="button">↺ titre automatique</button>
     </label>
     <div class="pd-row">
+      <label class="pd-field">Zone à imprimer
+        <select id="pd-zone">
+          <option value="city" selected>Toute la ville de Yaoundé</option>
+          <option value="district">Un arrondissement</option>
+          <option value="quartier">Un quartier</option>
+        </select>
+      </label>
+      <label class="pd-field" id="pd-district-f" style="display:none">Arrondissement
+        <select id="pd-district">
+          <option value="1">Yaoundé 1</option><option value="2">Yaoundé 2</option><option value="3">Yaoundé 3</option>
+          <option value="4" selected>Yaoundé 4</option><option value="5">Yaoundé 5</option><option value="6">Yaoundé 6</option><option value="7">Yaoundé 7</option>
+        </select>
+      </label>
+      <label class="pd-field" id="pd-quartier-f" style="display:none">Quartier
+        <input id="pd-quartier" type="text" list="pd-quartiers" placeholder="Tapez le nom du quartier…" autocomplete="off">
+        <datalist id="pd-quartiers"></datalist>
+      </label>
+    </div>
+    <p class="muted" id="pd-zone-msg" style="margin:-4px 0 10px"></p>
+    <div class="pd-row">
       <label class="pd-field">Format
         <select id="pd-paper"><option value="A4" selected>A4</option><option value="A3">A3</option></select>
       </label>
@@ -553,7 +573,7 @@
       </select>
     </label>
     <div class="pd-row">
-      <label class="pd-field">Taille de Yaoundé sur la carte
+      <label class="pd-field">Taille de la zone sur la carte
         <select id="pd-size">
           <option value="0.85">Plus petite (85 %)</option>
           <option value="1" selected>Ajustée au cadre (100 %)</option>
@@ -581,7 +601,7 @@
       <textarea id="pd-source" rows="3"></textarea>
       <button id="pd-reset-source" class="linkbtn" type="button">↺ texte automatique</button>
     </label>
-    <label class="pd-chk"><input type="checkbox" id="pd-mask" checked> Afficher seulement Yaoundé (l'extérieur de la ville reste blanc)</label>
+    <label class="pd-chk"><input type="checkbox" id="pd-mask" checked> Afficher seulement la zone choisie (l'extérieur reste blanc)</label>
     <label class="pd-chk"><input type="checkbox" id="pd-base" checked> Fond de carte (image satellite / OSM)</label>
     <p class="muted">Dans la fenêtre d'impression, choisissez « Enregistrer au format PDF », échelle 100 % et cochez « Graphiques d'arrière-plan ».</p>
     <div class="pd-actions">
@@ -623,6 +643,6 @@
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/proj4js/2.9.0/proj4.js"></script>
 <script src="https://unpkg.com/leaflet-routing-machine@3.2.12/dist/leaflet-routing-machine.js"></script>
-<script src="app.js?v=17"></script>
+<script src="app.js?v=18"></script>
 </body>
 </html>
