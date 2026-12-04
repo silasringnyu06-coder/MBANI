@@ -1210,7 +1210,7 @@ layersCtl.addOverlay(districtBoundsLayer, 'Arrondissements (Yaoundé)');
 districtBoundsLayer.addTo(map);
 loadDistricts().then(gj => { if (gj) districtBoundsLayer.addData(gj); });
 
-// ---------- 14. Print / PDF (one A4 landscape page: map + legend + analysis) ----------
+// ---------- 14. Print / PDF (A4 or A3: the whole city, one district or one quartier) ----------
 // The 🖨️ buttons open a small options window (title, show only Yaoundé, basemap). The page is then
 // laid out at the size of an A4 sheet, the tiles are loaded and the browser print window opens:
 // choose "Save as PDF" (Enregistrer au format PDF).
@@ -1240,6 +1240,7 @@ async function loadOutline() {
 function outerRings(gj) {
   const rings = [];
   (gj && gj.features ? gj.features.map(f => f.geometry) : [gj]).forEach(g => {
+    if (g && g.type === 'Feature') g = g.geometry;
     if (!g) return;
     const polys = g.type === 'Polygon' ? [g.coordinates] : g.type === 'MultiPolygon' ? g.coordinates : [];
     polys.forEach(p => rings.push(p[0].map(([x, y]) => { const [lng, lat] = isUTM(x, y) ? toWGS(x, y) : [x, y]; return [lat, lng]; })));
@@ -1247,8 +1248,8 @@ function outerRings(gj) {
   return rings;
 }
 // White mask over everything outside Yaoundé, with a dark outline of the city
-async function addMask() {
-  const rings = outerRings(await loadOutline());
+async function addMask(geo) {
+  const rings = outerRings(geo || await loadOutline());
   if (!rings.length) return null;
   const world = [[-89, -179.9], [-89, 179.9], [89, 179.9], [89, -179.9]];
   return L.layerGroup([
@@ -1257,18 +1258,72 @@ async function addMask() {
   ]).addTo(map);
 }
 
-const defaultPrintTitle = () => analysisOpen()
-  ? 'Répartition des permis de construire par arrondissement — Yaoundé'
-  : 'Permis de construire de Yaoundé — parcelles et bâtiments autorisés';
+// ---- Zone to print: the whole city, one district or one quartier ----
+// Districts come from the district layer already loaded; quartiers from /api/quartiers/bbox
+// (one request over the whole city, the first time the quartier option is chosen).
+let quartiersAll = null;                                    // label -> GeoJSON feature
+const normTxt = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+async function loadAllQuartiers() {
+  if (quartiersAll) return quartiersAll;
+  await loadDistricts();
+  const b = districtBoundsLayer.getLayers().length ? districtBoundsLayer.getBounds().pad(0.05)
+    : L.latLngBounds([3.70, 11.38], [4.00, 11.62]);
+  const res = await fetch(`${API_BASE}/api/quartiers/bbox?minLng=${b.getWest()}&minLat=${b.getSouth()}&maxLng=${b.getEast()}&maxLat=${b.getNorth()}`);
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const gj = await res.json();
+  quartiersAll = {};
+  (gj.features || []).forEach(f => {
+    const p = f.properties || {};
+    if (!p.name || p.name === 'Unknown Quartier') return;
+    const dn = detectArrondissement({ arrondissement: p.commune });
+    const label = dn ? `${p.name} (Yaoundé ${dn})` : p.commune && p.commune !== 'N/A' ? `${p.name} (${p.commune})` : p.name;
+    f.geometry = toWGS84Geom(f.geometry);
+    if (quartiersAll[label]) {                              // same name twice: keep both shapes together
+      const prev = quartiersAll[label];
+      prev.features ? prev.features.push(f) : (quartiersAll[label] = { type: 'FeatureCollection', features: [prev, f], properties: p });
+    } else quartiersAll[label] = f;
+  });
+  return quartiersAll;
+}
+// The zone chosen in the print window: null for the whole city, otherwise { kind, label, n, geo }
+function printZone() {
+  const kind = $('pd-zone').value;
+  if (kind === 'district') {
+    const n = $('pd-district').value;
+    const feats = districtsGeo ? districtsGeo.features.filter(f => f.properties.__n === n) : [];
+    return { kind, n, label: `Yaoundé ${n}`, geo: feats.length ? { type: 'FeatureCollection', features: feats } : null };
+  }
+  if (kind === 'quartier') {
+    const typed = normTxt($('pd-quartier').value);
+    if (!typed || !quartiersAll) return { kind, label: $('pd-quartier').value.trim(), geo: null };
+    const key = Object.keys(quartiersAll).find(k => normTxt(k) === typed)
+      || Object.keys(quartiersAll).find(k => normTxt(k).startsWith(typed));
+    if (!key) return { kind, label: $('pd-quartier').value.trim(), geo: null };
+    const f = quartiersAll[key], p = f.properties || {};
+    const n = detectArrondissement({ arrondissement: p.commune });
+    return { kind, label: key, name: p.name, n, geo: f.features ? { type: 'FeatureCollection', features: f.features } : f };
+  }
+  return null;
+}
+// Permits of the zone (by the district / quartier of their parcel on the map)
+function permitsInZone(z) {
+  if (!z) return globalPermitData.length;
+  if (z.kind === 'district') return globalPermitData.filter(r => detectArrondissement(r) === z.n).length;
+  return globalPermitData.filter(r => normTxt(r.map_quartier) === normTxt(z.name)).length;
+}
+const zoneWords = (z) => !z ? 'de Yaoundé' : z.kind === 'district' ? `de ${z.label}` : `du quartier ${z.label}`;
+const defaultPrintTitle = (z = (($('pd-zone') && $('pd-zone').value !== 'city') ? printZone() : null)) => analysisOpen()
+  ? (z ? `Permis de construire ${zoneWords(z)}` : 'Répartition des permis de construire par arrondissement — Yaoundé')
+  : `Permis de construire ${zoneWords(z)} — parcelles et bâtiments autorisés`;
 
 function fillPrintPage(keepBase) {
   const analysing = analysisOpen();
   const metric = anMetric === 'density' ? 'densité (permis / km²)' : 'nombre de permis';
   const dateBasis = anDateBasis === 'input' ? 'date de saisie' : 'date de délivrance';
-  setHTML('print-title', PRINT_VIEW.titles[printMode()] || defaultPrintTitle());
+  setHTML('print-title', PRINT_VIEW.titles[printMode()] || defaultPrintTitle(PRINT_VIEW.zone || null));
   setHTML('print-sub', analysing
     ? `Période : ${anYear === 'all' ? 'toutes les années' : periodText().trim()} · Indicateur : ${metric} · Selon la ${dateBasis}${selDistrict ? ` · Arrondissement sélectionné : Yaoundé ${selDistrict}` : ''}`
-    : `${globalPermitData.length} permis enregistrés dans MBANI WebGIS`);
+    : `${permitsInZone(PRINT_VIEW.zone)} permis enregistré(s) dans MBANI WebGIS${PRINT_VIEW.zone ? ' — ' + PRINT_VIEW.zone.label : ''}`);
   // Right column: the analysis when the panel is open, otherwise the map legend
   const side = $('print-side');
   if (analysing) {
@@ -1403,6 +1458,16 @@ function drawFrame(F, top) {
 
 async function printMap() {
   if (document.body.classList.contains('printing')) return;
+  // Zone to print (checked before anything changes on the page)
+  if ($('pd-zone').value === 'quartier') { try { await loadAllQuartiers(); } catch (e) {} }
+  if ($('pd-zone').value === 'district') await loadDistricts();
+  const zone = printZone();
+  if (zone && !zone.geo) {
+    setHTML('pd-zone-msg', zone.kind === 'quartier'
+      ? '⚠️ Quartier introuvable : choisissez un nom dans la liste.' : '⚠️ Limites de l\'arrondissement non disponibles.');
+    return;
+  }
+  PRINT_VIEW.zone = zone;
   const onlyYaounde = $('pd-mask').checked, keepBase = $('pd-base').checked;
   const paper = $('pd-paper').value, orient = $('pd-orient').value, layout = $('pd-layout').value, framed = $('pd-frame').checked;
   const arrow = NORTH_SIZES[$('pd-north').value] || NORTH_SIZES.M;
@@ -1415,7 +1480,7 @@ async function printMap() {
   if (!ps) { ps = document.createElement('style'); ps.id = 'print-page-style'; document.head.appendChild(ps); }
   ps.textContent = `@page { size: ${paper} ${orient}; margin: 0; }`;   // no browser header / footer
   const typed = $('pd-title').value.trim();
-  PRINT_VIEW.titles[printMode()] = typed === defaultPrintTitle() ? '' : typed;
+  PRINT_VIEW.titles[printMode()] = typed === defaultPrintTitle(zone) ? '' : typed;
   $('print-dialog').classList.remove('open');
   PRINT_VIEW.center = map.getCenter(); PRINT_VIEW.zoom = map.getZoom();
   const analysing = analysisOpen();
@@ -1426,10 +1491,21 @@ async function printMap() {
   // Without basemap and without analysis colours, Yaoundé is drawn as a light grey shape
   PRINT_VIEW.filled = !keepBase && !analysing && districtBoundsLayer.getLayers().length > 0;
   if (PRINT_VIEW.filled) { districtBoundsLayer.setStyle({ ...BOUNDS_STYLE, fill: true, fillColor: '#f1f5f9', fillOpacity: 1 }); districtBoundsLayer.bringToBack(); }
-  PRINT_VIEW.mask = onlyYaounde ? await addMask() : null;
+  PRINT_VIEW.mask = onlyYaounde ? await addMask(zone && zone.geo) : null;
+  // A chosen zone: its outline (when there is no mask), its name for a quartier,
+  // and the labels of the other districts hidden
+  PRINT_VIEW.extra = []; PRINT_VIEW.hiddenTips = [];
+  if (zone) {
+    if (!PRINT_VIEW.mask) PRINT_VIEW.extra.push(L.geoJSON(zone.geo, { pane: 'maskPane', style: { fill: false, color: '#0f172a', weight: 3 }, interactive: false }).addTo(map));
+    [districtBoundsLayer, districtLayer].forEach(g => g.eachLayer(l => {
+      const keep = zone.kind === 'district' && l.feature && l.feature.properties.__n === zone.n;
+      if (!keep && l.getTooltip && l.getTooltip() && l.isTooltipOpen()) { l.closeTooltip(); PRINT_VIEW.hiddenTips.push(l); }
+    }));
+  }
 
   map.attributionControl.setPrefix(false);
   fillPrintPage(keepBase);
+  if (zone && zone.kind === 'quartier') setHTML('print-title', PRINT_VIEW.titles[printMode()] || defaultPrintTitle(zone));
   document.body.classList.add('printing');
   if (analysing) document.body.classList.add('printing-analysis');
   if (!keepBase) document.body.classList.add('printing-nobase');
@@ -1438,7 +1514,8 @@ async function printMap() {
   const page = layoutPage(paper, orient, layout, framed, titleIn);
   map.invalidateSize();
   // Frame the page on Yaoundé (more room around it when the title and legend sit on the map)
-  const shape = PRINT_VIEW.mask ? L.featureGroup(PRINT_VIEW.mask.getLayers().slice(1))
+  const shape = zone ? L.geoJSON(zone.geo)
+    : PRINT_VIEW.mask ? L.featureGroup(PRINT_VIEW.mask.getLayers().slice(1))
     : analysing && districtLayer.getLayers().length ? districtLayer
     : districtBoundsLayer.getLayers().length ? districtBoundsLayer : null;
   // Fractional zoom while printing, so Yaoundé fills the frame exactly (the screen map only uses whole zoom steps),
@@ -1450,6 +1527,11 @@ async function printMap() {
     map.fitBounds(shape.getBounds(), { padding: pad, animate: false });
     if (sizeFactor !== 1) map.setZoom(map.getZoom() + Math.log2(sizeFactor), { animate: false });
   } else map.setView(PRINT_VIEW.center, PRINT_VIEW.zoom, { animate: false });
+  if (zone && zone.kind === 'quartier') {                    // name of the quartier in the middle of it
+    const t = L.tooltip({ permanent: true, direction: 'center', className: 'dist-name' })
+      .setLatLng(L.geoJSON(zone.geo).getBounds().getCenter()).setContent(zone.name || zone.label);
+    map.openTooltip(t); PRINT_VIEW.extra.push(t);
+  }
   if (layout === 'full') { const sd = $('print-side'); sd.style.top = (page.m.y + page.m.h - 12 - sd.offsetHeight) + 'px'; }
   // the map moved: put the legend box back in its corner (the coordinates frame uses the map size)
   drawFrame(framed ? page.F : 0, page.headH);
@@ -1467,6 +1549,8 @@ function endPrint() {
   if (PRINT_VIEW.zoomSnap !== undefined) map.options.zoomSnap = PRINT_VIEW.zoomSnap;
   map.attributionControl.setPrefix('<a href="https://leafletjs.com" title="A JavaScript library for interactive maps">Leaflet</a>');
   if (PRINT_VIEW.mask) { map.removeLayer(PRINT_VIEW.mask); PRINT_VIEW.mask = null; }
+  (PRINT_VIEW.extra || []).forEach(x => map.removeLayer(x)); PRINT_VIEW.extra = [];
+  (PRINT_VIEW.hiddenTips || []).forEach(l => { try { l.openTooltip(); } catch (e) {} }); PRINT_VIEW.hiddenTips = [];
   PRINT_VIEW.removed.forEach(l => l.addTo(map)); PRINT_VIEW.removed = [];
   if (PRINT_VIEW.filled) { districtBoundsLayer.setStyle(BOUNDS_STYLE); PRINT_VIEW.filled = false; }
   map.invalidateSize();
@@ -1475,8 +1559,37 @@ function endPrint() {
 window.addEventListener('afterprint', endPrint);
 
 // Options window opened by every 🖨️ button
+function showZoneFields() {
+  const k = $('pd-zone').value;
+  $('pd-district-f').style.display = k === 'district' ? '' : 'none';
+  $('pd-quartier-f').style.display = k === 'quartier' ? '' : 'none';
+  setHTML('pd-zone-msg', '');
+  if (k === 'quartier' && !quartiersAll) {
+    setHTML('pd-zone-msg', '⏳ Chargement de la liste des quartiers…');
+    loadAllQuartiers().then(q => {
+      $('pd-quartiers').innerHTML = Object.keys(q).sort((x, y) => x.localeCompare(y, 'fr')).map(n => `<option value="${n.replace(/"/g, '&quot;')}">`).join('');
+      setHTML('pd-zone-msg', `${Object.keys(q).length} quartiers disponibles : tapez les premières lettres du nom.`);
+    }).catch(() => setHTML('pd-zone-msg', '⚠️ Impossible de charger les quartiers (serveur).'));
+  }
+}
+// The automatic title follows the zone, unless the user has typed his own title
+let lastAutoTitle = '';
+function refreshAutoTitle() {
+  const cur = $('pd-title').value.trim();
+  if (!cur || cur === lastAutoTitle || cur === defaultPrintTitle(null)) {
+    lastAutoTitle = defaultPrintTitle(($('pd-zone').value !== 'city') ? printZone() : null);
+    $('pd-title').value = lastAutoTitle;
+  }
+}
+on('pd-zone', 'change', () => { showZoneFields(); refreshAutoTitle(); });
+on('pd-district', 'change', refreshAutoTitle);
+on('pd-quartier', 'change', refreshAutoTitle);
 function openPrintDialog() {
+  // From the analysis panel, a selected district is proposed as the zone to print
+  if (analysisOpen() && selDistrict) { $('pd-zone').value = 'district'; $('pd-district').value = selDistrict; }
+  showZoneFields();
   $('pd-title').value = PRINT_VIEW.titles[printMode()] || defaultPrintTitle();
+  lastAutoTitle = $('pd-title').value;
   if (!PRINT_VIEW.sourceEdited) $('pd-source').value = defaultSourceText($('pd-base').checked);
   $('print-dialog').classList.add('open');
 }
@@ -1486,7 +1599,7 @@ on('pd-source', 'input', () => { PRINT_VIEW.sourceEdited = true; });
 on('pd-base', 'change', () => { if (!PRINT_VIEW.sourceEdited) $('pd-source').value = defaultSourceText($('pd-base').checked); });
 on('pd-reset-source', 'click', () => { PRINT_VIEW.sourceEdited = false; $('pd-source').value = defaultSourceText($('pd-base').checked); });
 on('pd-cancel', 'click', () => $('print-dialog').classList.remove('open'));
-on('pd-reset-title', 'click', () => { PRINT_VIEW.titles[printMode()] = ''; $('pd-title').value = defaultPrintTitle(); });
+on('pd-reset-title', 'click', () => { PRINT_VIEW.titles[printMode()] = ''; $('pd-title').value = lastAutoTitle = defaultPrintTitle(); });
 on('print-close', 'click', endPrint);
 
 // ---------- 15. Start ----------
