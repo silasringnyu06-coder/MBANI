@@ -174,6 +174,63 @@
   .an-table tr.on td { background: #dbeafe; font-weight: 600; }
   .an-table tbody tr:hover td { background: #f1f5f9; }
   .muted { color: var(--muted); font-size: 12px; }
+  /* List of permit holders */
+  .print-btn.alt { border-color: #0f766e; background: #f0fdfa; color: #0f766e; }
+  #list-dialog { position: fixed; inset: 0; z-index: 3000; background: rgba(15, 23, 42, .5); display: none; align-items: center; justify-content: center; padding: 16px; }
+  #list-dialog.open { display: flex; }
+  .ld-count { font-size: 14px; font-weight: 700; color: #0f766e; margin: 4px 0 6px; }
+  .pd-actions .ld-csv { background: #ecfdf5; color: #0f766e; }
+  #print-list { display: none; }
+  body.printing-list > *:not(#print-list) { display: none !important; }
+  body.printing-list { background: #fff; overflow: visible; height: auto; }
+  body.printing-list #print-list { display: block; padding: 0 14mm; font-family: Arial, Helvetica, sans-serif; color: #0f172a; }
+  #print-list .pl-head h1 { font-size: 17pt; margin: 0 0 3pt; }
+  #print-list .pl-head p { margin: 0 0 2pt; font-size: 10pt; color: #334155; }
+  #print-list .pl-head { border-bottom: 2px solid #0f172a; padding: 12mm 0 6pt; margin-bottom: -4mm; }
+  #print-list table { width: 100%; border-collapse: collapse; font-size: 9pt; }
+  #print-list thead { display: table-header-group; }
+  #print-list tfoot { display: table-footer-group; }
+  #print-list th { text-align: left; background: #e2e8f0; border: 1px solid #94a3b8; padding: 4pt 5pt; font-size: 8.5pt; }
+  #print-list td { border: 1px solid #cbd5e1; padding: 3.5pt 5pt; vertical-align: top; }
+  #print-list tbody tr { page-break-inside: avoid; break-inside: avoid; }
+  #print-list tbody tr:nth-child(even) td { background: #f8fafc; }
+  #print-list .yr td { background: #dbeafe !important; font-weight: 700; border-color: #94a3b8; }
+  #print-list .sp td { border: 0; height: 10mm; padding: 0; background: none !important; }
+  #print-list .pl-foot { margin-top: 8pt; font-size: 8.5pt; color: #475569; border-top: 1px solid #94a3b8; padding-top: 5pt; white-space: pre-line; }
+  #print-list .pl-sign { margin-top: 18pt; display: flex; justify-content: flex-end; font-size: 10pt; }
+  #print-list .pl-sign div { width: 70mm; text-align: center; }
+  #print-list tr.pl-end td { border: 0; background: none !important; padding: 0; }
+  .var-toggle.on { background: var(--ink); color: #fff; }
+  .chart-btns { display: flex; gap: 6px; }
+  /* Chart type (bars / line) and large viewer */
+  .chart-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: -2px 0 8px; }
+  .chart-type button { padding: 5px 10px; font-size: 12.5px; }
+  #chart-view { position: fixed; inset: 0; z-index: 3000; background: rgba(15, 23, 42, .55); display: none; align-items: center; justify-content: center; padding: 16px; }
+  #chart-view.open { display: flex; }
+  .cv-card { background: #fff; border-radius: 16px; box-shadow: var(--shadow); width: min(1000px, 100%); max-height: 94vh; overflow: auto; padding: 18px 22px 14px; }
+  .cv-head { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+  .cv-head h3 { flex: 1; margin: 0; font-size: 18px; }
+  .cv-head h3 .linkbtn { font-size: 13px; }
+  #cv-bars { height: 380px; margin: 10px 0 30px; }
+  #cv-bars .bar .col { max-width: 60px; }
+  #cv-bars .bars { padding-top: 30px; }
+  #cv-bars .bar .tip { opacity: 1; font-size: 13px; position: static; margin-bottom: 4px; order: -1; }
+  #cv-bars .bar .yr, #cv-bars .bars.months .bar .yr { font-size: 13px; bottom: -22px; }
+  #cv-line { margin: 10px 0 14px; }
+  #cv-sum { font-size: 14.5px; }
+  @media print { #chart-view { display: none !important; } }
+  /* Evolution (line chart of permits over time) */
+  .trend-sum { font-size: 13px; line-height: 1.45; }
+  .trend-sum .tline { margin: 2px 0; }
+  .chg { font-weight: 700; white-space: nowrap; }
+  .chg.up { color: #15803d; } .chg.down { color: #b91c1c; } .chg.flat { color: #64748b; }
+  .trend { position: relative; margin-top: 6px; }
+  .trend svg { display: block; width: 100%; height: auto; overflow: visible; }
+  .trend .tt { position: absolute; pointer-events: none; background: #0f172a; color: #fff; font-size: 12px; padding: 5px 8px; border-radius: 6px; white-space: nowrap; transform: translate(-50%, -115%); display: none; }
+  .trend-table td { cursor: default; }
+  .trend-table td:nth-child(2), .trend-table th:nth-child(2) { text-align: right; }
+  #print-side .trend-sum { font-size: 10px; }
+  #print-side .trend svg text { font-size: 9px; }
   .an-missing { margin-top: 12px; background: #fef3c7; border-radius: 10px; padding: 10px 12px; font-size: 12.5px; line-height: 1.45; }
   .leaflet-tooltip.dist-label { background: rgba(255,255,255,.9); border: 0; box-shadow: 0 1px 4px rgba(0,0,0,.25); font-size: 11.5px; text-align: center; padding: 3px 7px; }
   .leaflet-tooltip.dist-label::before { display: none; }
@@ -364,6 +421,180 @@
     #coord-display { bottom: calc(var(--nav) + 6px); }
     .legend { bottom: calc(var(--nav) + 36px); }
   }
+
+  /* archive of scanned documents */
+  .doc-badge { display:inline-block; margin-left:6px; padding:1px 6px; border-radius:10px; background:#e0f2fe; color:#075985; font-size:11px; font-weight:600; }
+  #doc-box.drag { outline:2px dashed #2563eb; outline-offset:4px; border-radius:6px; }
+  .doc-list { display:grid; grid-template-columns:repeat(auto-fill,minmax(250px,1fr)); gap:10px; margin-bottom:12px; }
+  .doc-card { display:flex; gap:10px; border:1px solid #e2e8f0; border-radius:6px; padding:8px; background:#f8fafc; }
+  .doc-thumb { flex:0 0 64px; height:80px; border:1px solid #cbd5e1; border-radius:4px; background:#fff; display:flex; align-items:center; justify-content:center; overflow:hidden; text-decoration:none; }
+  .doc-thumb img { width:100%; height:100%; object-fit:cover; }
+  .doc-thumb span { font-weight:700; color:#b91c1c; font-size:13px; }
+  .doc-info { display:flex; flex-direction:column; gap:2px; font-size:13px; min-width:0; }
+  .doc-info small { color:#475569; font-size:11px; overflow-wrap:anywhere; }
+  .doc-links { margin-top:auto; font-size:12px; display:flex; gap:10px; }
+  .doc-muted { color:#64748b; font-size:13px; margin:0; }
+  .doc-form { border-top:1px solid #e2e8f0; padding-top:10px; display:flex; flex-direction:column; gap:8px; }
+  .doc-form-title { font-size:13px; color:#0f172a; }
+  .doc-row { display:flex; flex-wrap:wrap; gap:8px; }
+  .doc-form label { display:flex; flex-direction:column; font-size:12px; color:#475569; gap:3px; flex:1 1 160px; }
+  .doc-form select, .doc-form input:not([type=file]) { padding:6px 8px; border:1px solid #cbd5e1; border-radius:4px; font-size:13px; }
+  .doc-form > label.doc-wide { flex:0 0 auto; }
+  .doc-actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .doc-form label.doc-btn { flex:0 0 auto; flex-direction:row; cursor:pointer; padding:8px 12px; border-radius:6px; border:1px solid #0f172a; color:#0f172a; font-size:13px; font-weight:600; background:#fff; }
+  .doc-form label.doc-btn-main { background:#0f172a; color:#fff; }
+  .doc-form label.doc-check { flex-direction:row; align-items:center; gap:6px; flex:0 0 auto; }
+  .doc-drop { font-size:12px; color:#94a3b8; }
+  .doc-status { font-size:13px; min-height:18px; }
+
+  /* Roles: what each visitor may see */
+  body.role-citoyen .staff-only, body.role-none .staff-only, body:not(.role-admin) .admin-only { display: none !important; }
+  body:not(.role-citoyen) .citizen-only { display: none !important; }
+  body:not(.role-none) .public-only, body.role-none .auth-only { display: none !important; }
+  .lg-card { position: relative; }
+  #welcome { position: fixed; inset: 0; z-index: 4100; background: linear-gradient(160deg, rgba(15,23,42,.92), rgba(15,61,126,.86)); display: none; align-items: center; justify-content: center; padding: 16px; }
+  #welcome.open { display: flex; }
+  .wl-card { width: min(480px, 100%); }
+  .wl-choice { display: flex; gap: 14px; align-items: flex-start; width: 100%; text-align: left; margin-top: 12px; padding: 14px; border: 1.5px solid var(--line); border-radius: 12px; background: #f8fafc; cursor: pointer; font: inherit; }
+  .wl-choice:hover, .wl-choice:focus-visible { border-color: #1b64be; background: #eff6ff; outline: none; }
+  .wl-choice b { display: block; font-size: 16px; margin-bottom: 3px; }
+  .wl-choice small { display: block; color: #475569; font-size: 12.5px; line-height: 1.4; }
+  .wl-ic { font-size: 26px; line-height: 1; }
+  .wl-admin { border-color: #0f172a; }
+  #login-back { border: 0; background: none; color: #1b64be; font-weight: 600; cursor: pointer; padding: 0; margin-top: 10px; font-size: 13px; }
+  .lg-title { margin: 4px 0 4px; font-size: 16px; }
+  .lg-x { position: absolute; top: 12px; right: 12px; border: 1px solid var(--line); background: #fff; border-radius: 8px; width: 32px; height: 32px; cursor: pointer; }
+  .lock-box { background: #f8fafc; border: 1px dashed #94a3b8; border-radius: 10px; padding: 10px 12px; font-size: 13px; }
+  .lock-box p { margin: 0 0 8px; line-height: 1.45; }
+  .lock-row { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
+  .lock-row label { flex: 1 1 240px; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: #475569; }
+  .lock-row input { padding: 9px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; letter-spacing: .5px; }
+  .lock-row .doc-btn { padding: 9px 12px; border-radius: 8px; border: 1px solid #0f172a; font-weight: 600; cursor: pointer; }
+  #user-chip { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink); white-space: nowrap; }
+  #user-chip-name { max-width: 190px; overflow: hidden; text-overflow: ellipsis; }
+  @media (max-width: 1380px) { #user-chip em { display: none; } }
+  @media (max-width: 1560px) { #user-chip #user-chip-name { display: none; } }
+  #user-chip em { font-style: normal; color: var(--muted); font-size: 11px; margin-left: 3px; }
+  #user-chip button { border: 1px solid var(--line); background: #fff; border-radius: 8px; padding: 5px 8px; font-size: 12px; font-weight: 600; cursor: pointer; }
+  .citizen-note { margin: 0 16px 8px; background: #eff6ff; color: #1e3a8a; border-radius: 10px; padding: 8px 10px; font-size: 12.5px; line-height: 1.4; }
+  /* Login */
+  #login { position: fixed; inset: 0; z-index: 4000; background: linear-gradient(160deg, rgba(15,23,42,.88), rgba(15,61,126,.82)); display: none; align-items: center; justify-content: center; padding: 16px; }
+  #login.open { display: flex; }
+  .lg-card { background: #fff; border-radius: 16px; box-shadow: 0 20px 60px rgba(0,0,0,.35); width: min(440px, 100%); padding: 22px 22px 16px; max-height: 94vh; overflow: auto; }
+  .lg-brand { display: flex; gap: 12px; align-items: center; margin-bottom: 14px; }
+  .lg-brand h2 { margin: 0; font-size: 19px; } .lg-brand small { color: var(--muted); font-size: 12px; }
+  .lg-tabs { display: flex; gap: 6px; margin-bottom: 12px; flex-wrap: wrap; }
+  .lg-tabs button { flex: 1; border: 1px solid var(--line); background: #f8fafc; border-radius: 10px; padding: 9px 8px; font-weight: 600; font-size: 13px; cursor: pointer; }
+  .lg-tabs button.on { background: #0f172a; color: #fff; border-color: #0f172a; }
+  #login label, .dec-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: #475569; margin: 10px 0 0; }
+  #login input, .dec-form input, .dec-form select { padding: 9px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; }
+  #lc-code { font-family: monospace; font-size: 17px; letter-spacing: 2px; text-transform: uppercase; }
+  #lc-mode { display: flex; } #lc-mode button { flex: 1; font-size: 12.5px; }
+  .lg-go { width: 100%; margin-top: 14px; border: 0; border-radius: 10px; padding: 11px; background: #1b64be; color: #fff; font-weight: 700; font-size: 15px; cursor: pointer; }
+  .lg-go:disabled { opacity: .6; }
+  .lg-note { font-size: 12px; color: var(--muted); margin: 8px 0 0; }
+  .lg-msg { min-height: 20px; font-size: 13px; margin-top: 8px; }
+  .lg-legal { font-size: 11px; color: #64748b; border-top: 1px solid var(--line); padding-top: 8px; margin: 8px 0 0; }
+  /* Mayor's decision */
+  .dec-badge { display: inline-block; margin-top: 3px; padding: 1px 7px; border-radius: 10px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+  .dec-view { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; font-size: 13px; }
+  .dec-view > div { background: #f8fafc; border-radius: 6px; padding: 6px 8px; }
+  .dec-view span { display: block; font-size: 11px; color: #64748b; text-transform: uppercase; letter-spacing: .3px; }
+  .dec-view .dec-motif { grid-column: 1 / -1; }
+  .dec-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 0 10px; align-items: end; margin-top: 10px; border-top: 1px solid #e2e8f0; padding-top: 4px; }
+  .dec-form .dec-wide { grid-column: 1 / -1; }
+  .dec-form .doc-btn { margin-top: 10px; justify-self: start; }
+  .dec-form .doc-status { grid-column: 1 / -1; }
+  .dec-form label.doc-btn, .dec-form button.doc-btn { padding: 8px 12px; border-radius: 6px; border: 1px solid #0f172a; font-size: 13px; font-weight: 600; cursor: pointer; }
+  button.doc-btn-main { background: #0f172a; color: #fff; }
+  .dec-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+  /* Year comparison and satellite tables */
+  .cmp-table td, .sat-table td { cursor: default; }
+  .cmp-table td:not(:first-child), .cmp-table th:not(:first-child), .sat-table td:not(:first-child), .sat-table th:not(:first-child) { text-align: right; }
+  .sat-table th { font-size: 10px; } .sat-table td { font-size: 12px; padding: 6px 5px; }
+  .sat-table tr[data-n] td { cursor: pointer; }
+  .sat-table tr.tot td { border-top: 2px solid #94a3b8; }
+  .sat-h { margin: 14px 0 6px; font-size: 13.5px; }
+  .sat-search { width: 100%; padding: 7px 9px; border: 1px solid #cbd5e1; border-radius: 8px; margin-bottom: 6px; font-size: 13px; }
+  .table-scroll { overflow: auto; }
+  #an-metric button:disabled { opacity: .45; cursor: not-allowed; }
+  /* Administration */
+  #admin-dialog { position: fixed; inset: 0; z-index: 3500; background: rgba(15, 23, 42, .5); display: none; align-items: center; justify-content: center; padding: 16px; }
+  #admin-dialog.open { display: flex; }
+  .adm-card { width: min(820px, 100%); max-height: 92vh; overflow: auto; }
+  .adm-table td { cursor: default; vertical-align: top; }
+  .adm-tools { display: flex; flex-wrap: wrap; gap: 8px; }
+  .adm-out { white-space: pre-wrap; background: #0f172a; color: #e2e8f0; border-radius: 8px; padding: 10px; font-size: 12px; min-height: 60px; margin-top: 10px; }
+  @media (max-width: 768px) { #user-chip #user-chip-name { display: none; } }
+  @media print { #login, #welcome, #admin-dialog, #user-chip { display: none !important; } }
+
+  /* Register of files deposited */
+  #dossiers-dialog { position: fixed; inset: 0; z-index: 3400; background: rgba(15, 23, 42, .5); display: none; align-items: center; justify-content: center; padding: 16px; }
+  #dossiers-dialog.open { display: flex; }
+  #dossiers-dialog.picking { display: none; }
+  body.picking-point #map { cursor: crosshair; }
+  .dos-card { width: min(1000px, 100%); max-height: 94vh; overflow: auto; }
+  .dos-card .cv-head h3 .dec-badge { font-size: 12px; vertical-align: middle; }
+  .dos-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+  .dos-chips button { border: 1px solid var(--line); background: #f8fafc; border-radius: 20px; padding: 6px 12px; font-size: 13px; font-weight: 600; cursor: pointer; }
+  .dos-chips button.on { background: #0f172a; color: #fff; border-color: #0f172a; }
+  .dos-chips b { margin-left: 4px; }
+  .dos-tools { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  .dos-tools input { flex: 1 1 240px; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; }
+  .dos-tools select { padding: 8px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; }
+  .dos-tools .doc-btn, .dos-actions .doc-btn { padding: 8px 12px; border-radius: 6px; border: 1px solid #0f172a; font-size: 13px; font-weight: 600; cursor: pointer; background: #fff; }
+  .dos-tools .doc-btn-main, .dos-actions .doc-btn-main, .dos-accord .doc-btn-main { background: #0f172a; color: #fff; }
+  .dos-scroll { max-height: 56vh; }
+  .dos-table td { vertical-align: top; font-size: 12.5px; }
+  .dos-table tbody tr { cursor: pointer; }
+  .dos-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 10px; margin-top: 10px; }
+  .dos-form fieldset { border: 1px solid #e2e8f0; border-radius: 8px; padding: 6px 10px 10px; margin: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 8px; min-width: 0; }
+  .dos-form legend { font-weight: 700; font-size: 13px; padding: 0 4px; }
+  .dos-form label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: #475569; margin-top: 6px; }
+  .dos-form input, .dos-form select { width: 100%; box-sizing: border-box; padding: 7px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; min-width: 0; }
+  .dos-form input:disabled, .dos-form select:disabled { background: #f8fafc; color: #0f172a; }
+  .dos-form .dos-wide { grid-column: 1 / -1; }
+  .dos-form fieldset.dos-geo { grid-column: 1 / -1; }
+  @media (min-width: 900px) { .dos-form fieldset.dos-geo { grid-column: span 2; } }
+  .dos-bornes { display: flex; flex-direction: column; gap: 6px; }
+  .dos-bornes textarea { width: 100%; box-sizing: border-box; padding: 7px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font: 12.5px/1.45 ui-monospace, Consolas, monospace; resize: vertical; }
+  .dos-bornes textarea:disabled { background: #f8fafc; color: #0f172a; }
+  .dos-trace { align-self: flex-start; font-weight: 700; }
+  .dos-site { font-size: 12.5px; line-height: 1.55; margin-top: 6px; }
+  .site-status { color: #fff; font-weight: 700; padding: 5px 8px; border-radius: 4px; text-align: center; margin-bottom: 6px; }
+  .site-warn { background: #fef3c7; color: #78350f; border-radius: 6px; padding: 4px 8px; margin: 4px 0; }
+  .site-xy { margin-top: 6px; }
+  .site-xy summary { cursor: pointer; font-weight: 700; }
+  .site-xy table { border-collapse: collapse; width: 100%; margin-top: 4px; font: 12px ui-monospace, Consolas, monospace; }
+  .site-xy th, .site-xy td { border-bottom: 1px solid #e2e8f0; padding: 2px 6px; text-align: right; white-space: nowrap; }
+  .site-xy th:first-child, .site-xy td:first-child { text-align: left; }
+  .site-xy th { background: #f1f5f9; font-family: inherit; position: sticky; top: 0; }
+  .site-xy tbody { }
+  .site-xy .xy-poly td { background: #fef9c3; font-weight: 700; text-align: left; }
+  .xy-centre { font-size: 11.5px; color: #475569; margin-top: 3px; }
+  .site-pop .site-xy { max-height: 190px; overflow: auto; }
+  .site-pop { font-size: 12.5px; line-height: 1.5; min-width: 230px; }
+  .borne-tip { background: #fff; border: 1px solid #b45309; color: #78350f; font-weight: 700; font-size: 11px; padding: 0 4px; box-shadow: none; }
+  #dos-back { position: fixed; top: 74px; left: 50%; transform: translateX(-50%); z-index: 1200; background: #0f172a; color: #fff; border: 0; border-radius: 20px; padding: 10px 18px; font-size: 14px; font-weight: 700; cursor: pointer; box-shadow: 0 4px 14px rgba(0,0,0,.3); }
+  .dos-loc { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12.5px; margin-top: 6px; }
+  .dos-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+  .dos-decide { border: 1px solid #e2e8f0; border-radius: 8px; padding: 4px 12px 12px; }
+  .dos-actions .dos-refuse { border-color: #b91c1c; color: #b91c1c; }
+  .dos-actions .dos-accept { border-color: #15803d; color: #15803d; }
+  .dos-accord { background: #f0fdf4; border-radius: 8px; padding: 0 10px 10px; }
+  .dos-ok { background: #dcfce7; color: #14532d; border-radius: 8px; padding: 9px 12px; margin-bottom: 10px; font-size: 13.5px; }
+  .my-dos { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; margin-bottom: 6px; cursor: pointer; display: flex; flex-direction: column; gap: 2px; }
+  .my-dos small { color: #475569; font-size: 12px; }
+  #my-dossiers { margin: 0 16px 8px; }
+  @media (max-width: 640px) { .dos-form fieldset { grid-template-columns: 1fr; } }
+  @media print { #dossiers-dialog { display: none !important; } }
+
+  /* Secret code fields: eye to show / hide the code */
+  .pw-wrap { position: relative; display: block; }
+  .pw-wrap input { width: 100%; padding-right: 44px !important; box-sizing: border-box; }
+  .pw-eye { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); border: 0; background: transparent; font-size: 18px; width: 36px; height: 32px; border-radius: 6px; cursor: pointer; line-height: 1; filter: grayscale(1); opacity: .65; }
+  .pw-eye:hover, .pw-eye:focus-visible { background: #f1f5f9; opacity: 1; outline: none; }
+  .pw-eye.on { filter: none; opacity: 1; }
 </style>
 </head>
 <body>
@@ -392,7 +623,9 @@
     </div>
   </div>
 
-  <button class="register-btn alt" type="button" data-analysis-toggle>📊 Analyse</button>
+  <div id="user-chip"><span id="user-chip-name"></span><button type="button" class="public-only" data-login title="Connexion de l'administration">🔐 Connexion</button><button type="button" class="admin-only" data-admin title="Administration">⚙️</button><button type="button" class="auth-only" data-logout title="Se déconnecter">⏻ Quitter</button></div>
+  <button class="register-btn alt staff-only" type="button" data-dossiers>📥 Dossiers <span class="permit-count dos-count" style="display:none">0</span></button>
+  <button class="register-btn alt staff-only" type="button" data-analysis-toggle>📊 Analyse</button>
   <button class="register-btn" type="button" data-drawer-toggle>📋 Registre des permis <span class="permit-count" style="display:none">0</span></button>
 </header>
 
@@ -416,6 +649,11 @@
     <button id="toggleAllGeomBtn" type="button" onclick="toggleAllPermitsOnMap()"><span>🌐</span>Afficher toutes les entités</button>
     <button id="fab-gps" type="button"><span>🧭</span>Guidage GPS</button>
     <button type="button" data-print><span>🖨️</span>Imprimer / PDF</button>
+    <button type="button" data-list class="staff-only"><span>📄</span>Liste des bénéficiaires</button>
+    <button type="button" data-dossiers class="staff-only"><span>📥</span>Dossiers déposés</button>
+    <button type="button" data-admin class="admin-only"><span>⚙️</span>Administration</button>
+    <button type="button" data-login class="public-only"><span>🔐</span>Connexion (administration)</button>
+    <button type="button" data-logout class="auth-only"><span>⏻</span>Se déconnecter</button>
   </div>
 </div>
 
@@ -459,7 +697,11 @@
       <option value="7">Yaoundé 7</option><option value="Default">Non localisé / non précisé</option>
     </select>
   </div>
-  <details class="zone-tool">
+  <div id="my-dossiers" class="citizen-only"></div>
+  <div class="citizen-only citizen-note">🔓 Les informations de vos permis sont débloquées pour cette session. Les autres permis restent anonymes. ⏻ Quitter pour les masquer de nouveau.</div>
+  <div class="public-only citizen-note">ℹ️ Pour voir les informations personnelles d'un permis (NUI, CNI, téléphone, titre foncier, documents), ouvrez <b>Détails</b> et saisissez le <b>NUI du propriétaire</b>.</div>
+  <div class="filter staff-only" style="padding-top:0"><button class="print-btn alt" type="button" data-list style="margin-top:0">📄 Liste des bénéficiaires de permis (imprimer / Excel)</button></div>
+  <details class="zone-tool staff-only">
     <summary>🏛️ Limites de zonage par arrondissement</summary>
     <div class="filter" style="padding:8px 0 4px">
       <select id="zone-select" onchange="displayZoneInfo(this.value)">
@@ -502,16 +744,46 @@
       <div id="an-date" class="seg2">
         <button data-d="issue" class="on" type="button" title="Date de délivrance du permis">Délivrance</button>
         <button data-d="input" type="button" title="Date de saisie dans la base de données">Saisie</button>
+        <button data-d="depot" type="button" title="Date de dépôt du dossier à l'Hôtel de Ville">Dépôt</button>
       </div>
       <div id="an-metric" class="seg2">
         <button data-m="count" class="on" type="button">Nombre</button>
         <button data-m="density" type="button">Par km²</button>
+        <button data-m="coverage" id="an-metric-cov" type="button" title="Part des bâtiments vus sur satellite qui ont un permis accordé" disabled>Couverture</button>
+      </div>
+    </div>
+    <div class="an-controls an-sub">
+      <span class="muted">Dossiers :</span>
+      <div id="an-decision" class="seg2">
+        <button data-v="Accordé" class="on" type="button" title="Permis accordés (base des permis)">✔ Permis accordés</button>
+        <button data-v="En attente" type="button">⏳ En attente</button>
+        <button data-v="Refusé" type="button">✖ Refusés</button>
+        <button data-v="all" type="button" title="Tous les dossiers déposés">Tous</button>
       </div>
     </div>
     <button class="print-btn" type="button" data-print>🖨️ Imprimer la carte et l'analyse (PDF)</button>
+    <button class="print-btn alt" type="button" data-list>📄 Liste des bénéficiaires de permis (imprimer)</button>
     <div id="an-kpis" class="kpis"></div>
     <h3 id="an-chart-title">Permis par année</h3>
+    <div class="chart-tools">
+      <div id="an-chart-type" class="seg2 chart-type">
+        <button data-t="bars" class="on" type="button" title="Afficher en barres">▮ Barres</button>
+        <button data-t="line" type="button" title="Afficher en courbe (hausse / baisse)">📈 Courbe</button>
+      </div>
+      <div class="chart-btns">
+        <button id="an-var" class="btn-details var-toggle" type="button" title="Afficher ou masquer les hausses et baisses (+ / −) d'une période à l'autre">± Variations</button>
+        <button id="an-chart-big" class="btn-details" type="button" title="Ouvrir le graphique en grand (affichage seulement, non imprimé)">⤢ Agrandir</button>
+      </div>
+    </div>
+    <div id="an-trend-sum" class="trend-sum"></div>
     <div id="an-chart"></div>
+    <div id="an-trend" class="trend" style="display:none"></div>
+    <table id="an-trend-table" class="an-table trend-table"></table>
+    <h3 id="an-compare-title">📥 Dossiers déposés</h3>
+    <table id="an-compare" class="an-table cmp-table"></table>
+    <p id="an-compare-note" class="muted"></p>
+    <h3>🛰️ Bâti détecté par satellite et permis de construire</h3>
+    <div id="an-sat"></div>
     <h3>Classement des arrondissements</h3>
     <table id="an-table" class="an-table"></table>
     <h3>Légende de la carte</h3>
@@ -522,6 +794,69 @@
     </div>
   </div>
 </aside>
+
+<!-- List of permit holders: options window and printable document -->
+<div id="list-dialog" class="pd-modal" role="dialog" aria-label="Liste des bénéficiaires de permis">
+  <div class="pd-card">
+    <h3>📄 Liste des bénéficiaires de permis de construire</h3>
+    <div class="pd-row">
+      <label class="pd-field">Année de délivrance
+        <select id="ld-year"><option value="all">Toutes les années</option></select>
+      </label>
+      <label class="pd-field">Arrondissement
+        <select id="ld-district">
+          <option value="all">Tous les arrondissements</option>
+          <option value="1">Yaoundé 1</option><option value="2">Yaoundé 2</option><option value="3">Yaoundé 3</option>
+          <option value="4">Yaoundé 4</option><option value="5">Yaoundé 5</option><option value="6">Yaoundé 6</option><option value="7">Yaoundé 7</option>
+        </select>
+      </label>
+    </div>
+    <div class="pd-row">
+      <label class="pd-field">Trier par
+        <select id="ld-sort">
+          <option value="date" selected>Date de délivrance</option>
+          <option value="name">Nom du bénéficiaire (A → Z)</option>
+          <option value="district">Arrondissement, puis date</option>
+          <option value="number">Numéro du permis</option>
+        </select>
+      </label>
+      <label class="pd-field">Format
+        <select id="ld-orient"><option value="portrait" selected>A4 portrait</option><option value="landscape">A4 paysage</option></select>
+      </label>
+    </div>
+    <label class="pd-field">Titre du document
+      <input id="ld-title" type="text">
+    </label>
+    <p id="ld-count" class="ld-count"></p>
+    <p class="muted">Document interne : il contient des noms de personnes. Dans la fenêtre d'impression, choisissez « Enregistrer au format PDF ». Le bouton Excel enregistre la même liste en fichier CSV.</p>
+    <div class="pd-actions">
+      <button id="ld-cancel" type="button">Annuler</button>
+      <button id="ld-csv" type="button" class="ld-csv">⬇ Excel (CSV)</button>
+      <button id="ld-go" type="button">🖨️ Imprimer la liste</button>
+    </div>
+  </div>
+</div>
+<div id="print-list"></div>
+
+<!-- Large chart viewer: for viewing only, never printed -->
+<div id="chart-view" role="dialog" aria-label="Graphique des permis en grand">
+  <div class="cv-card">
+    <div class="cv-head">
+      <h3 id="cv-title">Permis</h3>
+      <div id="cv-type" class="seg2 chart-type">
+        <button data-t="bars" class="on" type="button">▮ Barres</button>
+        <button data-t="line" type="button">📈 Courbe</button>
+      </div>
+      <button id="cv-var" class="btn-details var-toggle" type="button" title="Afficher ou masquer les hausses et baisses">± Variations</button>
+      <button id="cv-close" class="btn-details" type="button" title="Fermer">✕</button>
+    </div>
+    <div id="cv-sum" class="trend-sum"></div>
+    <div id="cv-bars"></div>
+    <div id="cv-line" class="trend" style="display:none"></div>
+    <table id="cv-table" class="an-table trend-table"></table>
+    <p class="muted">Affichage seulement : cette fenêtre n'est pas imprimée. Cliquez une année pour voir ses mois. Pour un PDF, utilisez 🖨️ dans le panneau d'analyse.</p>
+  </div>
+</div>
 
 <!-- Print page (A4 landscape), shown only while printing -->
 <div id="print-head"><div id="print-title"></div><div id="print-sub"></div></div>
@@ -611,11 +946,85 @@
   </div>
 </div>
 
+<!-- Welcome: open the platform as an applicant (restricted) or as an administrator (secret code) -->
+<div id="welcome" role="dialog" aria-label="Accueil">
+  <div class="lg-card wl-card">
+    <div class="lg-brand"><div class="logo">MB</div><div><h2>MBANI WebGIS</h2><small>Permis de construire · Hôtel de Ville de Yaoundé</small></div></div>
+    <h3 class="lg-title">Comment voulez-vous ouvrir la plateforme ?</h3>
+    <button type="button" class="wl-choice" id="wl-public">
+      <span class="wl-ic">👤</span>
+      <span><b>Demandeur / public</b><small>Carte, liste des permis et noms des propriétaires. Les informations personnelles d'un permis s'affichent avec le NUI du propriétaire. Pas d'analyse.</small></span>
+    </button>
+    <button type="button" class="wl-choice wl-admin" id="wl-admin">
+      <span class="wl-ic">🛡️</span>
+      <span><b>Administrateur</b><small>Avec le code secret : accès à tout, sans restriction (analyse, informations personnelles, dossiers, documents).</small></span>
+    </button>
+  </div>
+</div>
+
+<!-- Login: citizen (own file only) or staff (all files) -->
+<div id="login" role="dialog" aria-label="Connexion">
+  <div class="lg-card">
+    <div class="lg-brand"><div class="logo">MB</div><div><h2>MBANI WebGIS</h2><small>Permis de construire · Hôtel de Ville de Yaoundé</small></div></div>
+    <button id="login-close" class="lg-x" type="button" title="Fermer">✕</button>
+    <h3 class="lg-title">🛡️ Connexion de l'administrateur</h3>
+    <form id="lc-form" autocomplete="off" style="display:none"><div id="login-citoyen"><div id="lc-mode"></div><div id="lc-by-code"></div><div id="lc-by-permit"></div></div></form>
+    <form id="lp-form" autocomplete="off">
+      <div id="login-personnel">
+        <label>Identifiant<input id="lp-user" autocomplete="username"></label>
+        <label>Code secret
+          <span class="pw-wrap"><input id="lp-code" type="password" autocomplete="current-password"><button type="button" class="pw-eye" data-eye="lp-code" title="Afficher le code" aria-label="Afficher le code">👁️</button></span>
+        </label>
+        <button id="lp-go" class="lg-go" type="submit">Se connecter</button>
+        <button id="login-back" type="button">← Ouvrir plutôt en tant que demandeur</button>
+        <p class="lg-note">Réservé à l'administration du service des permis de construire : accès à tout, sans restriction (analyse, informations personnelles, dossiers, documents).</p>
+      </div>
+    </form>
+    <div id="login-msg" class="lg-msg"></div>
+    <p class="lg-legal">Sans connexion : la carte et la liste des permis sont consultables ; les informations personnelles d'un propriétaire s'affichent dans « Détails » avec son NUI.</p>
+  </div>
+</div>
+
+<!-- Register of files deposited (stand-by / refused / accepted), separate from the permits -->
+<div id="dossiers-dialog" role="dialog" aria-label="Dossiers déposés"><div class="pd-card dos-card"><div id="dos-body"></div></div></div>
+
+<!-- Administration (administrators only) -->
+<div id="admin-dialog" class="pd-modal" role="dialog" aria-label="Administration">
+  <div class="pd-card adm-card">
+    <div class="cv-head"><h3>⚙️ Administration</h3><button id="ad-close" class="btn-details" type="button">✕</button></div>
+    <div class="lg-tabs"><button type="button" data-atab="users" class="on">👥 Comptes du personnel</button><button type="button" data-atab="journal">📜 Journal des accès</button><button type="button" data-atab="data">🗄️ Bases de données</button></div>
+    <div id="atab-users" class="atab">
+      <div id="au-list"></div>
+      <form id="au-form" class="dec-form" autocomplete="off">
+        <label>Identifiant<input id="au-id" required pattern="[A-Za-z0-9._\-]{3,60}" placeholder="ex. agent.okala"></label>
+        <label>Nom complet<input id="au-name" required maxlength="100"></label>
+        <label>Rôle<select id="au-role"><option value="agent">Agent (voit tout, ajoute des documents)</option><option value="admin">Administrateur (tout + décisions + comptes)</option></select></label>
+        <label>Code secret (10 caractères minimum)
+          <span class="pw-wrap"><input id="au-code" type="password" required minlength="10" autocomplete="new-password"><button type="button" class="pw-eye" data-eye="au-code" title="Afficher le code" aria-label="Afficher le code">👁️</button></span>
+        </label>
+        <button class="doc-btn doc-btn-main" type="submit">➕ Créer / mettre à jour le compte</button>
+        <span id="au-status" class="doc-status"></span>
+      </form>
+    </div>
+    <div id="atab-journal" class="atab" style="display:none"><div id="aj-list" class="table-scroll" style="max-height:60vh"></div></div>
+    <div id="atab-data" class="atab" style="display:none">
+      <div class="adm-tools">
+        <button class="btn-details" type="button" data-tool="/api/version">🔌 Serveur utilisé</button>
+        <button class="btn-details" type="button" data-tool="/api/documents/usage">📦 Espace utilisé</button>
+        <button class="btn-details" type="button" data-tool="/api/sync-status">🔄 Comparer local et Supabase</button>
+        <button class="btn-details" type="button" data-tool="/api/migrate-data">⬆️ Copier la base locale vers Supabase</button>
+        <button class="btn-details" type="button" data-tool="/api/analyse/bati-satellite?refresh=1">🛰️ Recalculer le bâti satellite</button>
+      </div>
+      <pre id="ad-out" class="adm-out"></pre>
+    </div>
+  </div>
+</div>
+
 <!-- Bottom navigation (phones) -->
 <nav class="bottom-nav">
   <button id="nav-map" class="on" type="button"><span class="i">🗺️</span>Carte</button>
   <button id="nav-register" type="button" data-drawer-toggle><span class="i">📋</span>Registre<span class="permit-count" style="display:none">0</span></button>
-  <button id="nav-analysis" type="button" data-analysis-toggle><span class="i">📊</span>Analyse</button>
+  <button id="nav-analysis" class="staff-only" type="button" data-analysis-toggle><span class="i">📊</span>Analyse</button>
   <button id="nav-search" type="button"><span class="i">🔎</span>Recherche</button>
   <button id="nav-gps" type="button"><span class="i">🧭</span>Guidage</button>
 </nav>
@@ -643,6 +1052,6 @@
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/proj4js/2.9.0/proj4.js"></script>
 <script src="https://unpkg.com/leaflet-routing-machine@3.2.12/dist/leaflet-routing-machine.js"></script>
-<script src="app.js?v=18"></script>
+<script src="app.js?v=36"></script>
 </body>
 </html>
