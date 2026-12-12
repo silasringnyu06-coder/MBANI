@@ -44,14 +44,28 @@ function readToken(req) {
 }
 app.use((req, res, next) => { req.user = readToken(req); next(); });
 
+// OPEN READING (as before the security changes): every GET address answers without login, in the browser bar
+// and in the app, on localhost and on Render. Actions that CHANGE data (create, modify, delete, decide, upload)
+// still need the administrator login. To lock the reading again, add OPEN_READ=0 to .env / Render Environment.
+const OPEN_READ = String(process.env.OPEN_READ ?? '1') !== '0';
+const openRead = (req) => OPEN_READ && (req.method === 'GET' || req.method === 'HEAD');
+if (OPEN_READ) console.log('ℹ️  OPEN_READ: all GET addresses answer without login (set OPEN_READ=0 to lock them).');
+
 const STAFF = ['admin', 'agent'];
-const isStaff = (req) => !!(req.user && STAFF.includes(req.user.role));
+const isStaff = (req) => openRead(req) || !!(req.user && STAFF.includes(req.user.role));
 const requireRole = (...roles) => (req, res, next) => {
+  if (openRead(req)) return next();
   if (req.user && roles.includes(req.user.role)) return next();
   res.status(req.user ? 403 : 401).json({ error: req.user ? 'Accès réservé à l\'administration' : 'Connexion requise' });
 };
 const requireStaff = requireRole(...STAFF);
 const requireAdmin = requireRole('admin');
+// Maintenance tools typed in the browser bar (migrate-data, sync-status…): allowed to a logged-in administrator,
+// or WITHOUT login when the browser runs on the same computer as the server (http://localhost:5000/...).
+// The real TCP address is used (not X-Forwarded-For), so nobody on the network or on Render can pretend to be local.
+const LOOPBACK = ['127.0.0.1', '::1', '::ffff:127.0.0.1'];
+const isLocalMachine = (req) => LOOPBACK.includes(req.socket.remoteAddress) && !req.get('x-forwarded-for');
+const adminOrLocal = (req, res, next) => (isLocalMachine(req) ? next() : requireAdmin(req, res, next));
 // May this visitor see this permit / parcel?
 const canSeePermit = (req, id) => isStaff(req) || !!(req.user && req.user.role === 'citoyen' && (req.user.permits || []).includes(Number(id)));
 const canSeeDossier = (req, id) => isStaff(req) || !!(req.user && req.user.role === 'citoyen' && id !== null && (req.user.dossiers || []).includes(Number(id)));
@@ -245,7 +259,9 @@ async function queryWithLocalFirst(queryText, params = []) {
 // =====================================================================
 // BUILDING PERMIT ENDPOINTS
 // =====================================================================
-app.get('/api/building-permit', requireStaff, async (req, res) => {
+app.get('/api/building-permit', async (req, res) => {
+  // Not logged in (applicant, or an older app.js): the PUBLIC list instead of an error
+  if (!isStaff(req)) return sendPublicPermits(res);
   try {
     // If the column permis_construire.proprietaire_id does not exist yet (schema not updated), use the old link
     const result = await queryWithLocalFirst(getBuildingPermitQuery(true))
@@ -268,9 +284,10 @@ const PERSONAL = ['proprietaire_nui', 'proprietaire_telephone', 'proprietaire_em
   'sexe', 'cni', 'co_owners', 'titre_foncier', 'num_tit_foncier_mère', 'num_tit_foncier_mere', 'title_rec_no', 'prop_cert_no',
   'prop_cert_date', 'qualite_demandeur', 'code_personnel'];
 // Version check: open /api/version in the browser to see which server.js is running
-app.get('/api/version', (req, res) => res.json({ version: 36, app: 'MBANI WebGIS', admin_configured: !!(process.env.ADMIN_USER && process.env.ADMIN_CODE), token_secret: !!process.env.TOKEN_SECRET }));
+app.get('/api/version', (req, res) => res.json({ version: 38, app: 'MBANI WebGIS', admin_configured: !!(process.env.ADMIN_USER && process.env.ADMIN_CODE), token_secret: !!process.env.TOKEN_SECRET }));
 
-app.get('/api/public/permits', async (req, res) => {
+app.get('/api/public/permits', (req, res) => sendPublicPermits(res));
+async function sendPublicPermits(res) {
   try {
     const result = await queryWithLocalFirst(getBuildingPermitQuery(true))
       .catch(() => queryWithLocalFirst(getBuildingPermitQuery(false)));
@@ -282,10 +299,10 @@ app.get('/api/public/permits', async (req, res) => {
     res.set('Cache-Control', 'no-store');
     res.json(rows);
   } catch (err) { res.status(500).json({ error: 'Server error fetching building permits', details: err.message }); }
-});
+}
 
 // Explicit cloud / local endpoints (handy to compare both databases in Chrome)
-app.get('/api/cloud-building-permit', requireAdmin, async (req, res) => {
+app.get('/api/cloud-building-permit', adminOrLocal, async (req, res) => {
   try {
     const result = await db.cloudQuery(getBuildingPermitQuery());
     res.status(200).json(result.rows);
@@ -295,7 +312,7 @@ app.get('/api/cloud-building-permit', requireAdmin, async (req, res) => {
   }
 });
 
-app.get('/api/local-building-permit', requireAdmin, async (req, res) => {
+app.get('/api/local-building-permit', adminOrLocal, async (req, res) => {
   try {
     const result = await db.localQuery(getBuildingPermitQuery());
     res.status(200).json(result.rows);
@@ -461,7 +478,7 @@ app.get('/api/yaounde-outline', async (req, res) => {
 // Optional filter: /api/stats/permits-by-district-year?year=2025
 // The district of a permit is the district polygon that contains a point inside its parcel.
 // The year is the issue date, or the date of entry in the database when the permit has no issue date.
-app.get('/api/stats/permits-by-district-year', requireStaff, async (req, res) => {
+app.get('/api/stats/permits-by-district-year', async (req, res) => {
   try {
     const query = `
       SELECT
@@ -489,7 +506,7 @@ app.get('/api/stats/permits-by-district-year', requireStaff, async (req, res) =>
 });
 
 // Parcelles BBox: groups all building permits of each parcel into an array
-app.get('/api/parcelles/bbox', requireStaff, async (req, res) => {
+app.get('/api/parcelles/bbox', async (req, res) => {   // open: shapes for the map; land title for staff only
   const { minLng, minLat, maxLng, maxLat } = req.query;
 
   try {
@@ -527,7 +544,7 @@ app.get('/api/parcelles/bbox', requireStaff, async (req, res) => {
       properties: {
         id: row.parcelle_id,
         plot_no: row.plot_no || 'N/A',
-        titre_foncier: row.titre_foncier || 'N/A',
+        titre_foncier: isStaff(req) ? (row.titre_foncier || 'N/A') : 'N/A',
         arrondissement: row.arrondissement || 'N/A',
         quartier: row.quartier || 'N/A',
         building_permits: row.building_permits
@@ -689,7 +706,7 @@ app.post('/api/sync-building-permit', requireAdmin, async (req, res) => {
 });
 
 // Auto-Create Tables in Supabase Cloud from Backend
-app.get('/api/setup-cloud-tables', requireAdmin, async (req, res) => {
+app.get('/api/setup-cloud-tables', adminOrLocal, async (req, res) => {
   try {
     await db.cloudQuery(`CREATE EXTENSION IF NOT EXISTS postgis;`);
 
@@ -819,7 +836,7 @@ const newStats = () => ({ ok: 0, errors: [] });
 
 // Migration Route: copies all 5 tables from LOCAL to Supabase Cloud.
 // Existing cloud rows are now UPDATED (geometry included) instead of skipped.
-app.get('/api/migrate-data', requireAdmin, async (req, res) => {
+app.get('/api/migrate-data', adminOrLocal, async (req, res) => {
   try {
     const sProp = newStats(), sPerson = newStats(), sParcel = newStats(), sCU = newStats(), sPermit = newStats();
 
@@ -929,7 +946,7 @@ app.get('/api/migrate-data', requireAdmin, async (req, res) => {
 });
 
 // Compare both databases: row counts, rows missing on one side, and rows whose geometry differs
-app.get('/api/sync-status', requireAdmin, async (req, res) => {
+app.get('/api/sync-status', adminOrLocal, async (req, res) => {
   try {
     const tables = [['proprietaire', 'proprietaire_id'], ['personne', 'personne_id'], ['parcelle', 'parcelle_id'], ['certificat_urbanisme', 'cu_id'], ['permis_construire', 'permis_id']];
     const status = {};
@@ -1076,7 +1093,7 @@ app.get('/api/documents/counts', requireRole('admin', 'agent', 'citoyen'), async
 });
 
 // Space used by the archive (to watch the Supabase quota)
-app.get('/api/documents/usage', requireAdmin, async (req, res) => {
+app.get('/api/documents/usage', adminOrLocal, async (req, res) => {
   try {
     const { r } = await docQuery(`SELECT COUNT(*)::int AS files, COALESCE(SUM(taille_octets),0)::bigint AS bytes,
       pg_database_size(current_database())::bigint AS db_bytes FROM document_scan`);
@@ -1485,7 +1502,7 @@ app.post('/api/dossiers/:id/accorder', requireAdmin, async (req, res) => {
 // The result is kept in memory for 6 hours (Administration > Recalculer to refresh).
 // =====================================================================
 const SAT_CACHE = new Map();
-app.get('/api/analyse/bati-satellite', requireStaff, async (req, res) => {
+app.get('/api/analyse/bati-satellite', async (req, res) => {
   const minConf = Math.min(1, Math.max(0, parseFloat(req.query.confiance) || 0.7));
   const key = String(minConf), hit = SAT_CACHE.get(key);
   if (hit && Date.now() - hit.t < 6 * 3600e3 && !(req.query.refresh && req.user.role === 'admin')) return res.json({ ...hit.data, cache: true });
