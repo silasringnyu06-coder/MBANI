@@ -3069,18 +3069,30 @@ const V3D_CSS = `
   #v3d-tools button.on { background: #0f172a; color: #fff; }
   #v3d-msg { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); color: #fff; font: 600 15px system-ui, sans-serif; z-index: 1; text-align: center; }
   .v3d-pop { font: 13px/1.4 system-ui, sans-serif; } .v3d-pop b.t { font-size: 14px; } .v3d-pop button { margin-top: 6px; border: 0; background: #0f172a; color: #fff; border-radius: 6px; padding: 5px 10px; cursor: pointer; }
-  @media (max-width: 640px) { #v3d-panel { width: auto; right: 80px; } #v3d-tools { bottom: 90px; } }`;
+  @media (max-width: 768px) {
+    #v3d-panel { top: 8px; left: 8px; right: 62px; width: auto; padding: 8px 10px; font-size: 12px; max-height: 58vh; overflow: auto; }
+    #v3d-panel h3 { font-size: 14px; } #v3d-panel .sub { margin-bottom: 4px; }
+    #v3d-close { top: 8px; right: 8px; padding: 9px 11px; font-size: 13px; }
+    #v3d-tools { display: none !important; }
+    #view3d .maplibregl-ctrl-bottom-left .maplibregl-ctrl-group { display: none; }   /* the pad replaces these buttons */
+  }`;
 
+// Is 3D graphics (WebGL) available on this device?
+function v3dWebGL() {
+  try { const c = document.createElement('canvas'); return !!(window.WebGLRenderingContext && (c.getContext('webgl2') || c.getContext('webgl') || c.getContext('experimental-webgl'))); }
+  catch (e) { return false; }
+}
 function v3dSetup() {
   if ($('view3d')) return;
+  if (isMobile()) V3D.osm = false;                                  // the other buildings of the city are heavy for a phone
   const st = document.createElement('style'); st.textContent = V3D_CSS; document.head.appendChild(st);
   const box = document.createElement('div'); box.id = 'view3d';
   box.innerHTML = `<div id="v3d-map"></div><div id="v3d-msg">⏳ Chargement de la vue 3D…</div>
     <div id="v3d-panel"><button id="v3d-fold" type="button" title="Réduire">▾</button>
       <h3>🏙️ Bâtiments en 3D</h3><div class="sub" id="v3d-count"></div>
+      <form id="v3d-find" class="v3d-search" autocomplete="off"><input id="v3d-q" type="search" placeholder="Nom, N° de permis, dossier, quartier…" spellcheck="false"><button type="submit" title="Rechercher">🔍</button></form>
+      <div id="v3d-found" class="sub"></div>
       <div class="body">
-        <form id="v3d-find" class="v3d-search" autocomplete="off"><input id="v3d-q" type="search" placeholder="Nom, N° de permis, dossier, quartier…" spellcheck="false"><button type="submit" title="Rechercher">🔍</button></form>
-        <div id="v3d-found" class="sub"></div>
         <b>Couleur des bâtiments</b>
         <div class="seg" id="v3d-color"><button type="button" data-c="comp" class="on">Conformité</button><button type="button" data-c="height">Hauteur</button></div>
         <div id="v3d-legend"></div>
@@ -3094,6 +3106,7 @@ function v3dSetup() {
     <button id="v3d-close" type="button">✕ Fermer la 3D</button>
     <div id="v3d-tools"><button id="v3d-pitch" type="button" class="on">3D</button><button id="v3d-rotate" type="button">⟳ Tourner</button><button id="v3d-north" type="button">⬆ Nord</button></div>`;
   document.body.appendChild(box);
+  if (isMobile()) { $('v3d-osm').checked = false; $('v3d-panel').classList.add('folded'); $('v3d-fold').textContent = '▸'; }
   $('v3d-close').onclick = () => open3D(false);
   $('v3d-fold').onclick = () => { const p = $('v3d-panel'); p.classList.toggle('folded'); $('v3d-fold').textContent = p.classList.contains('folded') ? '▸' : '▾'; };
   document.querySelectorAll('#v3d-color button').forEach(b => b.onclick = () => { V3D.colorBy = b.dataset.c; v3dSeg('v3d-color', b); v3dPaint(); });
@@ -3203,8 +3216,16 @@ async function open3D(open) {
   setHTML('v3d-found', ''); v3dHighlight([]);
   if (!V3D.map) {
     const c = map.getCenter();
-    V3D.map = new lib.Map({ container: 'v3d-map', style: v3dStyle(), center: [c.lng, c.lat], zoom: Math.max(1, map.getZoom() - 1),
-      pitch: 60, bearing: -20, maxPitch: 80, antialias: true, attributionControl: { compact: true } });
+    if (!v3dWebGL()) { setHTML('v3d-msg', '❌ Cet appareil ou ce navigateur ne peut pas afficher la 3D (WebGL désactivé).<br><small>Essayez Chrome à jour, désactivez le mode « économie de données / batterie », ou utilisez un ordinateur.</small>'); return; }
+    try {
+      V3D.map = new lib.Map({ container: 'v3d-map', style: v3dStyle(), center: [c.lng, c.lat], zoom: Math.max(1, map.getZoom() - 1),
+        pitch: 60, bearing: -20, maxPitch: 80, attributionControl: { compact: true },
+        antialias: !isMobile(),                                      // phones: lighter rendering
+        pixelRatio: Math.min(window.devicePixelRatio || 1, isMobile() ? 1.5 : 2),
+        fadeDuration: isMobile() ? 0 : 300 });
+    } catch (e) { V3D.map = null; setHTML('v3d-msg', '❌ La 3D n\'a pas pu démarrer sur cet appareil : ' + esc(e.message)); return; }
+    V3D.map.on('error', (e) => console.warn('MBANI 3D:', e && e.error ? e.error.message : e));
+    V3D.map.on('webglcontextlost', () => setHTML('v3d-msg', '⚠️ Mémoire graphique du téléphone saturée : fermez la 3D, puis rouvrez-la (ou désactivez le relief et les autres bâtiments).'));
     V3D.map.addControl(new lib.NavigationControl({ visualizePitch: true }), 'bottom-left');
     V3D.map.addControl(new lib.ScaleControl({ unit: 'metric' }), 'bottom-left');
     ['mousedown', 'touchstart', 'wheel'].forEach(ev => V3D.map.getCanvasContainer().addEventListener(ev, () => v3dRotate(false), { passive: true }));
@@ -3391,6 +3412,8 @@ function v3dDossierVis() {
   ['d-plot-fill', 'd-plot-line', 'd-vol', 'hl-dos'].forEach(id => m.setLayoutProperty(id, 'visibility', V3D.dossiers && isStaffUser() ? 'visible' : 'none'));
 }
 
+// Phones: the ⋮ menu scrolls when it is taller than the screen
+(function () { const st = document.createElement('style'); st.textContent = '@media (max-width: 768px) { .tools-menu { max-height: calc(100vh - var(--top) - var(--nav) - 90px); overflow-y: auto; } }'; document.head.appendChild(st); })();
 // Button in the ⋮ tools menu, just before "Imprimer / PDF"
 (function add3DButton() {
   const menu = document.querySelector('.tools-menu');
@@ -3601,7 +3624,7 @@ const PAD_CSS = `
   #v3d-pad.folded .wheel, #v3d-pad.folded .pinfo { display: none; }
   #v3d-tools { bottom: 300px !important; }
   #v3d-pad.folded ~ #v3d-tools { bottom: 80px !important; }
-  @media (max-width: 640px) { #v3d-pad { transform: scale(.82); transform-origin: right bottom; right: 8px; bottom: 70px; } #v3d-tools { bottom: 330px !important; } }`;
+  @media (max-width: 768px) { #v3d-pad { transform: scale(.78); transform-origin: right bottom; right: 8px; bottom: 18px; } }`;
 
 function v3dPad() {
   if ($('v3d-pad') || !$('view3d')) return;
@@ -3641,6 +3664,7 @@ function v3dPad() {
       <label title="0 = sans relief">⛰️ Relief <input id="pad-relief" type="range" min="0" max="3" step="0.1" value="${V3D.terrain ? (V3D.exag || 1.4) : 0}"> <span id="pad-relief-v">${V3D.terrain ? '×' + (V3D.exag || 1.4) : 'off'}</span></label>
     </div>`;
   $('view3d').insertBefore(pad, $('v3d-tools'));
+  if (isMobile()) { pad.classList.add('folded'); pad.querySelector('[data-a="fold"]').textContent = '▴'; }
   const m = () => V3D.map;
   const stop = () => v3dRotate(false);
   // readout and compass follow the camera
