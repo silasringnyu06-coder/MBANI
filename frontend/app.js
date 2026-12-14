@@ -1233,7 +1233,7 @@ async function openDossier(id) {
           <label>N° du permis de construire *<input id="dd-num" placeholder="ex. 245/PC/CUY/Y4/2026"></label>
           <label>N° de l'arrêté<input id="dd-arrete"></label>
           <button class="doc-btn doc-btn-main" type="button" onclick="accordDossier()">✔ Accorder et enregistrer dans Supabase</button>
-          <p class="doc-muted dec-wide">Le propriétaire et le permis sont créés dans la base des permis (Supabase), puis copiés dans la base locale. Les documents scannés suivent le permis. Dessinez ensuite la parcelle dans QGIS.</p>
+          <p class="doc-muted dec-wide">Le propriétaire et le permis sont créés dans la base des permis (Supabase), puis copiés dans la base locale. Les documents scannés suivent le permis. Si les bornes ont été saisies, la parcelle est enregistrée aussi ; sinon, dessinez-la dans QGIS.</p>
         </div>
         <div id="dd-status" class="doc-status"></div>
       </div>` : ''}
@@ -1295,7 +1295,7 @@ async function accordDossier() {
     renderDossierLayer(); updateDossierCount();
     await openDossier(j.dossier.dossier_id);
     setHTML('dd-status', '');
-    $('dos-body').insertAdjacentHTML('afterbegin', `<div class="dos-ok">✅ Permis <b>${esc(num)}</b> accordé et enregistré dans Supabase${j.saved_local ? ' et dans la base locale' : ''}. Il apparaît maintenant dans le registre des permis.</div>`);
+    $('dos-body').insertAdjacentHTML('afterbegin', `<div class="dos-ok">✅ Permis <b>${esc(num)}</b> accordé et enregistré dans Supabase${j.parcel_created ? ', avec sa parcelle (bornes du dossier)' : ''}${j.saved_local ? ' et dans la base locale' : ''}. Il apparaît maintenant dans le registre des permis${j.parcel_created ? ' et sur la carte' : ''}.</div>`);
     loadBuildingPermit();                                  // the new permit joins the register
   } catch (e) { st.innerHTML = `<span style="color:#b91c1c;">❌ ${esc(e.message)}</span>`; }
 }
@@ -3035,3 +3035,813 @@ pickServer().then((s) => {
 });
 // Asked every time the site is opened or refreshed, unless an administrator is already signed in
 if (!isStaffUser()) showWelcome(true);
+
+// ---------- 17. 3D view of the buildings (MapLibre GL, loaded only when the button is clicked) ----------
+// The permit buildings are raised to their real height (hauteur_construction, or floors × 3 m) over the
+// satellite image, coloured by compliance (green / red) or by height. The 2D map above is not changed:
+// the 3D view opens in its own window and uses the permits already loaded (globalPermitData).
+// Button "2D / 3D" tilts the camera; the OSM buildings of the city and the relief can be added as context.
+const V3D = { map: null, open: false, colorBy: 'comp', base: 'sat', osm: true, terrain: false, dossiers: true, rot: null, data: null, lib: null, all: [], hits: [], pop: null };
+const V3D_CSS = `
+  #view3d { position: fixed; inset: 0; z-index: 2500; background: #0f172a; display: none; }
+  #view3d.open { display: block; }
+  #v3d-map { position: absolute; inset: 0; }
+  #v3d-panel { position: absolute; top: 12px; left: 12px; z-index: 2; width: 270px; max-width: calc(100vw - 24px); background: rgba(255,255,255,.96);
+    border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,.35); padding: 12px 14px; font: 13px/1.35 system-ui, sans-serif; color: #0f172a; }
+  #v3d-panel h3 { margin: 0 0 2px; font-size: 15px; } #v3d-panel .sub { color: #64748b; font-size: 12px; margin-bottom: 8px; }
+  #v3d-panel .seg { display: flex; gap: 4px; margin: 6px 0; } #v3d-panel .seg button { flex: 1; border: 1px solid #cbd5e1; background: #fff; border-radius: 8px; padding: 6px 4px; font-weight: 600; font-size: 12px; cursor: pointer; }
+  #v3d-panel .seg button.on { background: #0f172a; color: #fff; border-color: #0f172a; }
+  #v3d-panel label.ck { display: flex; align-items: center; gap: 6px; margin: 4px 0; cursor: pointer; }
+  #v3d-panel select { width: 100%; margin: 6px 0; padding: 6px; border-radius: 8px; border: 1px solid #cbd5e1; }
+  #v3d-panel .lg { display: flex; align-items: center; gap: 6px; margin: 3px 0; font-size: 12px; } #v3d-panel .sw { width: 14px; height: 14px; border-radius: 3px; display: inline-block; }
+  #v3d-panel .ramp { height: 10px; border-radius: 5px; background: linear-gradient(90deg,#fde68a,#f59e0b,#c2410c,#7c2d12); margin: 4px 0 2px; }
+  #v3d-panel .rampl { display: flex; justify-content: space-between; font-size: 11px; color: #64748b; }
+  #v3d-panel .hide-sm { } #v3d-fold { float: right; border: 0; background: transparent; font-size: 16px; cursor: pointer; }
+  #v3d-panel.folded .body { display: none; }
+  .v3d-search { display: flex; gap: 4px; margin: 6px 0 2px; } .v3d-search input { flex: 1; min-width: 0; padding: 8px 10px; border-radius: 10px; border: 1px solid #cbd5e1; font-size: 13px; }
+  .v3d-search button { border: 0; background: #0f172a; color: #fff; border-radius: 10px; padding: 0 12px; cursor: pointer; font-size: 15px; }
+  #v3d-found { min-height: 0; margin: 2px 0 6px; } #v3d-found a { color: #1d4ed8; cursor: pointer; text-decoration: underline; }
+  .v3d-pop .acc { display: flex; gap: 4px; margin-top: 6px; } .v3d-pop .acc input { flex: 1; min-width: 0; padding: 5px 6px; border: 1px solid #cbd5e1; border-radius: 6px; }
+  .v3d-pop .acc button { margin: 0; background: #15803d; } .v3d-pop .st { font-size: 12px; margin-top: 4px; }
+  #v3d-close { position: absolute; top: 12px; right: 12px; z-index: 2; border: 0; background: #0f172a; color: #fff; border-radius: 10px; padding: 10px 14px; font-weight: 700; cursor: pointer; box-shadow: 0 6px 18px rgba(0,0,0,.35); }
+  #v3d-tools { position: absolute; right: 12px; bottom: 34px; z-index: 2; display: flex; flex-direction: column; gap: 6px; }
+  #v3d-tools button { border: 0; background: rgba(255,255,255,.96); border-radius: 10px; padding: 9px 12px; font-weight: 700; cursor: pointer; box-shadow: 0 6px 18px rgba(0,0,0,.3); font-size: 13px; }
+  #v3d-tools button.on { background: #0f172a; color: #fff; }
+  #v3d-msg { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); color: #fff; font: 600 15px system-ui, sans-serif; z-index: 1; text-align: center; }
+  .v3d-pop { font: 13px/1.4 system-ui, sans-serif; } .v3d-pop b.t { font-size: 14px; } .v3d-pop button { margin-top: 6px; border: 0; background: #0f172a; color: #fff; border-radius: 6px; padding: 5px 10px; cursor: pointer; }
+  @media (max-width: 640px) { #v3d-panel { width: auto; right: 80px; } #v3d-tools { bottom: 90px; } }`;
+
+function v3dSetup() {
+  if ($('view3d')) return;
+  const st = document.createElement('style'); st.textContent = V3D_CSS; document.head.appendChild(st);
+  const box = document.createElement('div'); box.id = 'view3d';
+  box.innerHTML = `<div id="v3d-map"></div><div id="v3d-msg">⏳ Chargement de la vue 3D…</div>
+    <div id="v3d-panel"><button id="v3d-fold" type="button" title="Réduire">▾</button>
+      <h3>🏙️ Bâtiments en 3D</h3><div class="sub" id="v3d-count"></div>
+      <div class="body">
+        <form id="v3d-find" class="v3d-search" autocomplete="off"><input id="v3d-q" type="search" placeholder="Nom, N° de permis, dossier, quartier…" spellcheck="false"><button type="submit" title="Rechercher">🔍</button></form>
+        <div id="v3d-found" class="sub"></div>
+        <b>Couleur des bâtiments</b>
+        <div class="seg" id="v3d-color"><button type="button" data-c="comp" class="on">Conformité</button><button type="button" data-c="height">Hauteur</button></div>
+        <div id="v3d-legend"></div>
+        <b>Fond de carte</b>
+        <div class="seg" id="v3d-base"><button type="button" data-b="sat" class="on">Satellite</button><button type="button" data-b="osm">Plan</button></div>
+        <label class="ck"><input type="checkbox" id="v3d-osm" checked> Autres bâtiments de la ville (OSM)</label>
+        <label class="ck"><input type="checkbox" id="v3d-terrain"> Relief (collines de Yaoundé)</label>
+        <label class="ck staff-only"><input type="checkbox" id="v3d-dos" checked> Dossiers déposés (en attente / refusés)</label>
+        <div class="sub" style="margin:6px 0 0">Clic droit + glisser (ou 2 doigts) pour incliner et tourner.</div>
+      </div></div>
+    <button id="v3d-close" type="button">✕ Fermer la 3D</button>
+    <div id="v3d-tools"><button id="v3d-pitch" type="button" class="on">3D</button><button id="v3d-rotate" type="button">⟳ Tourner</button><button id="v3d-north" type="button">⬆ Nord</button></div>`;
+  document.body.appendChild(box);
+  $('v3d-close').onclick = () => open3D(false);
+  $('v3d-fold').onclick = () => { const p = $('v3d-panel'); p.classList.toggle('folded'); $('v3d-fold').textContent = p.classList.contains('folded') ? '▸' : '▾'; };
+  document.querySelectorAll('#v3d-color button').forEach(b => b.onclick = () => { V3D.colorBy = b.dataset.c; v3dSeg('v3d-color', b); v3dPaint(); });
+  document.querySelectorAll('#v3d-base button').forEach(b => b.onclick = () => { V3D.base = b.dataset.b; v3dSeg('v3d-base', b); v3dBase(); });
+  $('v3d-osm').onchange = (e) => { V3D.osm = e.target.checked; v3dOsm(); };
+  $('v3d-terrain').onchange = (e) => { V3D.terrain = e.target.checked; v3dTerrain(); };
+  $('v3d-pitch').onclick = () => { const m = V3D.map; if (!m) return; const flat = m.getPitch() > 5; m.easeTo({ pitch: flat ? 0 : 60, duration: 900 }); $('v3d-pitch').textContent = flat ? '2D' : '3D'; $('v3d-pitch').classList.toggle('on', !flat); };
+  $('v3d-rotate').onclick = () => v3dRotate(!V3D.rot);
+  $('v3d-north').onclick = () => V3D.map && V3D.map.easeTo({ bearing: 0, duration: 800 });
+  $('v3d-find').onsubmit = (e) => { e.preventDefault(); v3dSearch($('v3d-q').value); };
+  $('v3d-q').oninput = (e) => { if (!e.target.value.trim()) v3dSearch(''); };
+  $('v3d-dos').onchange = (e) => { V3D.dossiers = e.target.checked; v3dDossierVis(); };
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && V3D.open) open3D(false); });
+}
+const v3dSeg = (id, b) => document.querySelectorAll(`#${id} button`).forEach(x => x.classList.toggle('on', x === b));
+
+// MapLibre GL is loaded from the CDN the first time only
+function v3dLoadLib() {
+  if (window.maplibregl) return Promise.resolve(window.maplibregl);
+  if (V3D.lib) return V3D.lib;
+  V3D.lib = new Promise((ok, ko) => {
+    const css = document.createElement('link'); css.rel = 'stylesheet'; css.href = 'https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css'; document.head.appendChild(css);
+    const s = document.createElement('script'); s.src = 'https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js';
+    s.onload = () => ok(window.maplibregl); s.onerror = () => { V3D.lib = null; ko(new Error('bibliothèque 3D non chargée (connexion Internet ?)')); };
+    document.head.appendChild(s);
+  });
+  return V3D.lib;
+}
+
+// Number of levels above ground ("R+2" = 3 levels) and height in metres (3 m per level when the height is not given)
+function v3dLevels(r) {
+  const raw = String(r.etages_hors_sol || r.nombre_planchers || '1');
+  return Math.max(1, parseInt((raw.match(/\d+/) || ['1'])[0], 10) + (/^\s*(g|r|rdc)\s*\+/i.test(raw) ? 1 : 0));
+}
+function v3dHeight(r) { const h = parseFloat(r.hauteur_construction); return h > 0 ? h : v3dLevels(r) * 3; }
+// Polygons (and multipolygons) of a stored geometry, in WGS84
+function v3dPolys(raw) {
+  const g = raw && toWGS84Geom(raw);
+  if (!g) return [];
+  const list = g.type === 'FeatureCollection' ? g.features.map(f => f.geometry) : g.geometries ? g.geometries : [g.geometry || g];
+  return list.filter(x => x && (x.type === 'Polygon' || x.type === 'MultiPolygon'));
+}
+// GeoJSON of the permits: buildings (extruded) and parcels (flat)
+function v3dBuildData() {
+  const blds = [], parcels = [];
+  globalPermitData.forEach((r, idx) => {
+    const key = String(r.permis_id || r.numero_permis || idx);
+    let comp = null; try { comp = checkZoningCompliance(r).isCompliant; } catch (e) {}
+    const props = { key, idx, num: String(na(r.numero_permis)), holder: String(holderOf(r)), h: +v3dHeight(r).toFixed(1), lv: v3dLevels(r), ok: comp === true,
+      given: parseFloat(r.hauteur_construction) > 0, q: String(r.map_quartier || r.quartier || ''), arr: String(r.map_commune || r.permit_arrondissement || '') };
+    v3dPolys(r.building_geom).forEach(geometry => blds.push({ type: 'Feature', geometry, properties: props }));
+    v3dPolys(r.parcel_geom).forEach(geometry => parcels.push({ type: 'Feature', geometry, properties: { key, num: props.num } }));
+  });
+  V3D.data = { type: 'FeatureCollection', features: blds };
+  // files of the register not yet accepted (staff only): their plot, and the volume asked (levels × 3 m)
+  const dos = [];
+  (isStaffUser() ? DOS.list : []).filter(d => d.decision !== 'Accordé' && d.parcelle_geojson).forEach(d => {
+    const raw = String(d.nombre_niveaux || '1');
+    const lv = Math.max(1, parseInt((raw.match(/\d+/) || ['1'])[0], 10) + (/^\s*(g|r|rdc)\s*\+/i.test(raw) ? 1 : 0));
+    const props = { key: 'D' + d.dossier_id, did: d.dossier_id, num: String(d.numero_dossier || ''), holder: String(d.proprietaire_nom || ''), dec: d.decision,
+      lv, h: lv * 3, q: String(d.quartier || ''), arr: String(d.arrondissement || ''), works: [d.nature_travaux, d.usage_bati].filter(Boolean).join(' · '),
+      dep: d.date_depot ? fmtDay(fullDate(d.date_depot)) : '', motif: String(d.motif_decision || ''), zone: d.zone_code ? `${d.zone_code} – ${d.zone_vocation || ''}` : '' };
+    let g = null; try { g = typeof d.parcelle_geojson === 'string' ? JSON.parse(d.parcelle_geojson) : d.parcelle_geojson; } catch (e) {}
+    if (g && (g.type === 'Polygon' || g.type === 'MultiPolygon')) dos.push({ type: 'Feature', geometry: g, properties: props });
+  });
+  // search index: every permit and file that can be placed on the 3D map
+  const words = (p) => normTxt([p.num, p.holder, p.q, p.arr].join(' '));
+  const all = new Map();
+  blds.concat(parcels, dos).forEach(f => {
+    const p = f.properties, k = p.key, e = all.get(k) || { key: k, label: '', text: '', feats: [], dossier: !!p.did };
+    e.feats.push(f);
+    if (p.holder !== undefined) { e.text = words(p); e.label = `${p.did ? 'Dossier' : 'Permis'} ${p.num}${p.holder ? ' — ' + p.holder : ''}`; }
+    all.set(k, e);
+  });
+  globalPermitData.forEach((r, idx) => { const e = all.get(String(r.permis_id || r.numero_permis || idx)); if (e && !e.text) { e.text = normTxt([r.numero_permis, holderOf(r), r.map_quartier, r.quartier, r.map_commune].join(' ')); e.label = `Permis ${na(r.numero_permis)} — ${holderOf(r)}`; } });
+  V3D.all = [...all.values()];
+  return { blds: V3D.data, parcels: { type: 'FeatureCollection', features: parcels }, dos: { type: 'FeatureCollection', features: dos } };
+}
+
+function v3dStyle() {
+  return { version: 8,
+    sources: {
+      sat: { type: 'raster', tiles: ['https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}'], tileSize: 256, maxzoom: 20, attribution: 'Imagery © Google' },
+      osm: { type: 'raster', tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'], tileSize: 256, maxzoom: 19, attribution: '© OpenStreetMap contributors' }
+    },
+    layers: [
+      { id: 'bg', type: 'background', paint: { 'background-color': '#0f172a' } },
+      { id: 'sat', type: 'raster', source: 'sat', paint: { 'raster-saturation': -0.15, 'raster-contrast': 0.05 } },
+      { id: 'osm', type: 'raster', source: 'osm', layout: { visibility: 'none' } }
+    ] };
+}
+
+async function open3D(open) {
+  v3dSetup();
+  V3D.open = open;
+  $('view3d').classList.toggle('open', open);
+  if (!open) { v3dRotate(false); return; }
+  try { const el = document.querySelector('.fabs'); el.classList.remove('open'); } catch (e) {}
+  let lib;
+  try { lib = await v3dLoadLib(); } catch (e) { setHTML('v3d-msg', '❌ ' + esc(e.message)); return; }
+  const { blds, parcels, dos } = v3dBuildData();
+  const n = blds.features.length;
+  const hs = blds.features.map(f => f.properties.h);
+  const nd = new Set(dos.features.map(f => f.properties.key)).size;
+  setHTML('v3d-count', (n ? `${new Set(blds.features.map(f => f.properties.key)).size} bâtiment(s) de permis · ${Math.min(...hs)}–${Math.max(...hs)} m de haut` : 'Aucun bâtiment dessiné dans les permis chargés.')
+    + (nd ? ` · ${nd} dossier(s) déposé(s)` : ''));
+  setHTML('v3d-found', ''); v3dHighlight([]);
+  if (!V3D.map) {
+    const c = map.getCenter();
+    V3D.map = new lib.Map({ container: 'v3d-map', style: v3dStyle(), center: [c.lng, c.lat], zoom: Math.max(1, map.getZoom() - 1),
+      pitch: 60, bearing: -20, maxPitch: 80, antialias: true, attributionControl: { compact: true } });
+    V3D.map.addControl(new lib.NavigationControl({ visualizePitch: true }), 'bottom-left');
+    V3D.map.addControl(new lib.ScaleControl({ unit: 'metric' }), 'bottom-left');
+    ['mousedown', 'touchstart', 'wheel'].forEach(ev => V3D.map.getCanvasContainer().addEventListener(ev, () => v3dRotate(false), { passive: true }));
+    await new Promise(res => V3D.map.once('load', res));
+    v3dLayers(lib, blds, parcels, dos);
+  } else {
+    V3D.map.resize();
+    V3D.map.getSource('p-bld').setData(blds);
+    V3D.map.getSource('p-parcel').setData(parcels);
+    V3D.map.getSource('d-plot').setData(dos);
+  }
+  setTimeout(() => { const q = $('v3d-q'); if (q && !isMobile()) q.focus(); }, 300);
+  setHTML('v3d-msg', '');
+  // where to look: the permit selected on the 2D map, else the 2D view if close enough, else all permits
+  const sel = activeKey && blds.features.filter(f => f.properties.key === String(activeKey).split('#')[0]);
+  if (sel && sel.length) v3dFly(sel, 18.3);
+  else if (map.getZoom() >= 15) V3D.map.jumpTo({ center: [map.getCenter().lng, map.getCenter().lat], zoom: map.getZoom() - 1 + 0.5, pitch: 60, bearing: -20 });
+  else if (n) v3dFly(blds.features, 17);
+}
+
+function v3dLayers(lib, blds, parcels, dos) {
+  const m = V3D.map;
+  try { m.setLight({ anchor: 'viewport', color: '#ffffff', intensity: 0.45, position: [1.3, 210, 40] }); } catch (e) {}
+  m.addSource('p-parcel', { type: 'geojson', data: parcels });
+  m.addSource('p-bld', { type: 'geojson', data: blds });
+  m.addLayer({ id: 'p-parcel-fill', type: 'fill', source: 'p-parcel', paint: { 'fill-color': '#00d2ff', 'fill-opacity': 0.18 } });
+  m.addLayer({ id: 'p-parcel-line', type: 'line', source: 'p-parcel', paint: { 'line-color': '#00d2ff', 'line-width': 2.5 } });
+  m.addLayer({ id: 'p-bld-shadow', type: 'fill', source: 'p-bld', paint: { 'fill-color': '#000', 'fill-opacity': 0.35, 'fill-translate': [3, 3] } });
+  m.addLayer({ id: 'p-bld', type: 'fill-extrusion', source: 'p-bld',
+    paint: { 'fill-extrusion-color': '#22c55e', 'fill-extrusion-height': ['get', 'h'], 'fill-extrusion-base': 0,
+      'fill-extrusion-opacity': 0.95, 'fill-extrusion-vertical-gradient': true } });
+  m.addLayer({ id: 'p-bld-line', type: 'line', source: 'p-bld', paint: { 'line-color': '#ffffff', 'line-width': 1, 'line-opacity': 0.7 } });
+  // files not yet accepted: dashed plot + see-through volume asked (orange = stand-by, red = refused)
+  const DCOL = ['match', ['get', 'dec'], 'Refusé', '#dc2626', '#f59e0b'];
+  m.addSource('d-plot', { type: 'geojson', data: dos });
+  m.addLayer({ id: 'd-plot-fill', type: 'fill', source: 'd-plot', paint: { 'fill-color': DCOL, 'fill-opacity': 0.2 } });
+  m.addLayer({ id: 'd-plot-line', type: 'line', source: 'd-plot', paint: { 'line-color': DCOL, 'line-width': 2.5, 'line-dasharray': [2, 1.5] } });
+  m.addLayer({ id: 'd-vol', type: 'fill-extrusion', source: 'd-plot', paint: { 'fill-extrusion-color': DCOL, 'fill-extrusion-height': ['get', 'h'], 'fill-extrusion-opacity': 0.35 } });
+  // search result: yellow outline on the plots and buildings found
+  m.addLayer({ id: 'hl-parcel', type: 'line', source: 'p-parcel', filter: ['in', ['get', 'key'], ['literal', []]], paint: { 'line-color': '#facc15', 'line-width': 5 } });
+  m.addLayer({ id: 'hl-bld', type: 'line', source: 'p-bld', filter: ['in', ['get', 'key'], ['literal', []]], paint: { 'line-color': '#facc15', 'line-width': 4 } });
+  m.addLayer({ id: 'hl-dos', type: 'line', source: 'd-plot', filter: ['in', ['get', 'key'], ['literal', []]], paint: { 'line-color': '#facc15', 'line-width': 5 } });
+  ['d-vol', 'd-plot-fill'].forEach(id => {
+    m.on('mouseenter', id, () => { m.getCanvas().style.cursor = 'pointer'; });
+    m.on('mouseleave', id, () => { m.getCanvas().style.cursor = ''; });
+    m.on('click', id, (e) => { if (!m.queryRenderedFeatures(e.point, { layers: ['p-bld'] }).length) v3dDossierPopup(e.features[0].properties, e.lngLat); });
+  });
+  v3dPaint(); v3dOsm(); v3dTerrain(); v3dDossierVis();
+  m.on('mouseenter', 'p-bld', () => { m.getCanvas().style.cursor = 'pointer'; });
+  m.on('mouseleave', 'p-bld', () => { m.getCanvas().style.cursor = ''; });
+  m.on('click', 'p-bld', (e) => v3dPermitPopup(e.features[0].properties, e.lngLat));
+}
+
+// Colours: compliance (green / red) or height (yellow -> dark brown)
+function v3dPaint() {
+  const m = V3D.map; if (!m || !m.getLayer('p-bld')) return v3dLegend();
+  const color = V3D.colorBy === 'height'
+    ? ['interpolate', ['linear'], ['get', 'h'], 3, '#fde68a', 9, '#f59e0b', 15, '#c2410c', 30, '#7c2d12']
+    : ['case', ['get', 'ok'], '#22c55e', '#ef4444'];
+  m.setPaintProperty('p-bld', 'fill-extrusion-color', color);
+  v3dLegend();
+}
+function v3dLegend() {
+  setHTML('v3d-legend', V3D.colorBy === 'height'
+    ? '<div class="ramp"></div><div class="rampl"><span>3 m</span><span>9 m</span><span>15 m</span><span>30 m +</span></div>'
+    : '<div class="lg"><span class="sw" style="background:#22c55e"></span>Conforme aux règles de la zone</div><div class="lg"><span class="sw" style="background:#ef4444"></span>Non conforme</div><div class="lg"><span class="sw" style="background:rgba(0,210,255,.35);border:2px solid #00d2ff"></span>Parcelle du permis</div>');
+}
+function v3dBase() {
+  const m = V3D.map; if (!m) return;
+  m.setLayoutProperty('sat', 'visibility', V3D.base === 'sat' ? 'visible' : 'none');
+  m.setLayoutProperty('osm', 'visibility', V3D.base === 'osm' ? 'visible' : 'none');
+}
+// Buildings of the whole city from OpenStreetMap (OpenFreeMap vector tiles), in light grey, for context
+function v3dOsm() {
+  const m = V3D.map; if (!m || !m.isStyleLoaded()) return;
+  if (V3D.osm && !m.getSource('ofm')) {
+    try {
+      m.addSource('ofm', { type: 'vector', url: 'https://tiles.openfreemap.org/planet' });
+      m.addLayer({ id: 'osm-bld', type: 'fill-extrusion', source: 'ofm', 'source-layer': 'building', minzoom: 14,
+        paint: { 'fill-extrusion-color': '#e7e5e4', 'fill-extrusion-opacity': 0.6,
+          'fill-extrusion-height': ['coalesce', ['get', 'render_height'], 6], 'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0] } }, 'p-parcel-fill');
+    } catch (e) { console.warn('MBANI 3D: OSM buildings unavailable', e); }
+  }
+  if (m.getLayer('osm-bld')) m.setLayoutProperty('osm-bld', 'visibility', V3D.osm ? 'visible' : 'none');
+}
+// Relief from a free elevation model (Terrarium tiles), slightly exaggerated so the hills read well
+function v3dTerrain() {
+  const m = V3D.map; if (!m || !m.isStyleLoaded()) return;
+  try {
+    if (V3D.terrain) {
+      if (!m.getSource('dem')) m.addSource('dem', { type: 'raster-dem', tiles: ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'], encoding: 'terrarium', tileSize: 256, maxzoom: 14 });
+      m.setTerrain({ source: 'dem', exaggeration: V3D.exag || 1.4 });
+      // hill shading (light and shadow on the slopes) so the relief reads well from above too
+      if (!m.getSource('dem-hs')) m.addSource('dem-hs', { type: 'raster-dem', tiles: ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'], encoding: 'terrarium', tileSize: 256, maxzoom: 14 });
+      if (!m.getLayer('hillshade')) m.addLayer({ id: 'hillshade', type: 'hillshade', source: 'dem-hs', paint: { 'hillshade-exaggeration': 0.55, 'hillshade-shadow-color': '#1e293b', 'hillshade-highlight-color': '#ffffff' } }, m.getLayer('osm-bld') ? 'osm-bld' : 'p-parcel-fill');
+      m.setLayoutProperty('hillshade', 'visibility', 'visible');
+    } else { m.setTerrain(null); if (m.getLayer('hillshade')) m.setLayoutProperty('hillshade', 'visibility', 'none'); }
+  } catch (e) { console.warn('MBANI 3D: relief unavailable', e); }
+}
+function v3dFly(features, maxZoom) {
+  const m = V3D.map; if (!m || !features.length) return;
+  let w = 180, s = 90, e = -180, n = -90;
+  const walk = (c) => typeof c[0] === 'number' ? (w = Math.min(w, c[0]), e = Math.max(e, c[0]), s = Math.min(s, c[1]), n = Math.max(n, c[1])) : c.forEach(walk);
+  features.forEach(f => walk(f.geometry.coordinates));
+  m.fitBounds([[w, s], [e, n]], { padding: 80, maxZoom, pitch: 60, bearing: -20, duration: 1800 });
+}
+// Slow turn around the centre of the view (stops as soon as the user touches the map)
+function v3dRotate(on) {
+  if (V3D.rot) cancelAnimationFrame(V3D.rot);
+  V3D.rot = null;
+  const b = $('v3d-rotate'); if (b) b.classList.toggle('on', !!on);
+  if (!on || !V3D.map) return;
+  const step = () => { V3D.map.setBearing(V3D.map.getBearing() + 0.15); V3D.rot = requestAnimationFrame(step); };
+  V3D.rot = requestAnimationFrame(step);
+}
+
+// ---- Search in the 3D view: type a name, a permit or file number, or a quartier, then Enter ----
+function v3dHighlight(keys) {
+  const m = V3D.map; if (!m || !m.getLayer('hl-bld')) return;
+  ['hl-parcel', 'hl-bld', 'hl-dos'].forEach(id => m.setFilter(id, ['in', ['get', 'key'], ['literal', keys]]));
+}
+function v3dSearch(q) {
+  const t = normTxt(q);
+  if (!t) { V3D.hits = []; v3dHighlight([]); setHTML('v3d-found', ''); return; }
+  const parts = t.split(/\s+/);
+  const hits = V3D.all.filter(e => e.text && parts.every(p => e.text.includes(p)) && (V3D.dossiers || !e.dossier));
+  V3D.hits = hits;
+  v3dHighlight(hits.map(h => h.key));
+  if (!hits.length) { setHTML('v3d-found', `<span style="color:#b91c1c">Aucun permis ni dossier trouvé pour « ${esc(q.trim())} ».</span>`); return; }
+  setHTML('v3d-found', hits.length === 1 ? `📍 ${esc(hits[0].label)}`
+    : `${hits.length} résultats : ` + hits.slice(0, 6).map((h, i) => `<a onclick="v3dGoHit(${i})">${esc(h.label)}</a>`).join(' · ') + (hits.length > 6 ? ' …' : ''));
+  v3dFly(hits.flatMap(h => h.feats), hits.length === 1 ? 18.3 : 17);
+  if (hits.length === 1) setTimeout(() => v3dOpenHit(hits[0]), 1900);
+}
+function v3dGoHit(i) { const h = V3D.hits[i]; if (!h) return; v3dHighlight([h.key]); v3dFly(h.feats, 18.3); setTimeout(() => v3dOpenHit(h), 1900); }
+function v3dOpenHit(h) {
+  const f = h.feats.find(x => x.properties.holder !== undefined) || h.feats[0]; if (!f) return;
+  let w = 180, s = 90, e = -180, n = -90;
+  const walk = (c) => typeof c[0] === 'number' ? (w = Math.min(w, c[0]), e = Math.max(e, c[0]), s = Math.min(s, c[1]), n = Math.max(n, c[1])) : c.forEach(walk);
+  walk(f.geometry.coordinates);
+  const at = { lng: (w + e) / 2, lat: (s + n) / 2 };
+  if (f.properties.did) v3dDossierPopup(f.properties, at); else if (f.properties.lv) v3dPermitPopup(f.properties, at);
+}
+function v3dPermitPopup(p, at) {
+  if (V3D.pop) V3D.pop.remove();
+  V3D.pop = new maplibregl.Popup({ maxWidth: '280px' }).setLngLat(at).setHTML(`<div class="v3d-pop"><b class="t">Permis ${esc(p.num)}</b><br>${esc(p.holder)}<br>
+      ${p.arr ? esc(p.arr) : ''}${p.q ? ' · ' + esc(p.q) : ''}<br>
+      🏢 ${p.lv} niveau(x) · <b>${p.h} m</b>${p.given === true || p.given === 'true' ? '' : ' <small>(estimée : 3 m par niveau)</small>'}<br>
+      ${p.ok === true || p.ok === 'true' ? '<span style="color:#15803d;font-weight:700">✔ Conforme</span>' : '<span style="color:#b91c1c;font-weight:700">✖ Non conforme</span>'}<br>
+      <button type="button" onclick="open3D(false); showDetails(${+p.idx})">Détails du permis</button></div>`).addTo(V3D.map);
+}
+// File not yet accepted: its details, and for the administrator the permit number and "Accorder" (-> Supabase)
+function v3dDossierPopup(p, at) {
+  if (V3D.pop) V3D.pop.remove();
+  const did = +p.did;
+  V3D.pop = new maplibregl.Popup({ maxWidth: '300px' }).setLngLat(at).setHTML(`<div class="v3d-pop"><b class="t">Dossier ${esc(p.num)}</b>
+      ${decisionBadge({ _dossier: true, decision: p.dec })}<br>${esc(p.holder)}<br>
+      ${p.arr ? esc(p.arr) : ''}${p.q ? ' · ' + esc(p.q) : ''}${p.dep ? `<br>Déposé le ${esc(p.dep)}` : ''}${p.works ? `<br>${esc(p.works)}` : ''}
+      <br>🏗️ Volume demandé : ${p.lv} niveau(x) ≈ ${p.h} m${p.zone ? `<br>🗺️ Zone ${esc(p.zone)}` : ''}
+      ${p.dec === 'Refusé' && p.motif ? `<br><span style="color:#b91c1c">Motif : ${esc(p.motif)}</span>` : ''}
+      ${isAdmin() ? `<div class="acc"><input id="v3a-num" placeholder="N° du permis (ex. 245/PC/CUY/Y4/2026)"><button type="button" onclick="v3dAccord(${did})">✔ Accorder</button></div>
+        <div class="st" id="v3a-st">Le permis, le propriétaire et la parcelle seront enregistrés dans Supabase.</div>` : ''}
+      <button type="button" style="background:#475569" onclick="open3D(false); openDossiers(${did})">Ouvrir le dossier</button></div>`).addTo(V3D.map);
+}
+// "Accorder" from the 3D view: the same server route as the file window (POST /api/dossiers/:id/accorder -> Supabase)
+async function v3dAccord(id) {
+  const st = $('v3a-st'), num = ($('v3a-num').value || '').trim();
+  if (!num) { st.innerHTML = '<span style="color:#b91c1c">❌ Tapez d\'abord le N° du permis.</span>'; $('v3a-num').focus(); return; }
+  st.innerHTML = '⏳ Enregistrement dans Supabase…';
+  try {
+    const j = await apiJSON(`/api/dossiers/${id}/accorder`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ numero_permis: num }) });
+    const i = DOS.list.findIndex(x => x.dossier_id === id); if (i >= 0) DOS.list[i] = j.dossier;
+    renderDossierLayer(); updateDossierCount();
+    st.innerHTML = `<span style="color:#15803d">✅ Permis ${esc(num)} accordé et enregistré dans Supabase${j.parcel_created ? ' avec sa parcelle' : ''}${j.saved_local ? ' (et en local)' : ''}.</span>`;
+    await loadBuildingPermit();                            // the new permit joins the register, the 2D map and the 3D view
+    const { blds, parcels, dos } = v3dBuildData();
+    V3D.map.getSource('p-bld').setData(blds); V3D.map.getSource('p-parcel').setData(parcels); V3D.map.getSource('d-plot').setData(dos);
+    const h = V3D.all.find(e => !e.dossier && e.label.startsWith('Permis ' + num));
+    if (h) { v3dHighlight([h.key]); v3dFly(h.feats, 18.3); }
+  } catch (e) { st.innerHTML = `<span style="color:#b91c1c">❌ ${esc(e.message)}</span>`; }
+}
+function v3dDossierVis() {
+  const m = V3D.map; if (!m || !m.getLayer('d-vol')) return;
+  ['d-plot-fill', 'd-plot-line', 'd-vol', 'hl-dos'].forEach(id => m.setLayoutProperty(id, 'visibility', V3D.dossiers && isStaffUser() ? 'visible' : 'none'));
+}
+
+// Button in the ⋮ tools menu, just before "Imprimer / PDF"
+(function add3DButton() {
+  const menu = document.querySelector('.tools-menu');
+  if (!menu || document.getElementById('fab-3d')) return;
+  const b = document.createElement('button');
+  b.id = 'fab-3d'; b.type = 'button'; b.innerHTML = '<span>🏙️</span>Bâtiments en 3D';
+  b.addEventListener('click', () => open3D(true));
+  menu.insertBefore(b, menu.querySelector('[data-print]'));
+})();
+
+
+// ---------- 18. Distance from the building to the roads (OpenStreetMap) ----------
+// For a permit (or a deposited file), the shortest distance from the building (else the parcel)
+// to the nearest road and to the nearest main road (trunk / primary / secondary / tertiary),
+// measured in metres in UTM 32N. Roads come from OpenStreetMap through the Overpass API
+// (read from the browser, nothing stored on the server). The distance is measured to the AXIS of
+// the road as drawn in OSM: the edge of the road is about half the road width closer.
+const ROAD = { cache: {}, layer: L.layerGroup(), servers: ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter'] };
+const MAIN_RX = /^(motorway|trunk|primary|secondary|tertiary)(_link)?$/;
+const ROAD_TYPE = { motorway: 'autoroute', trunk: 'route nationale', primary: 'route principale', secondary: 'route secondaire', tertiary: 'route tertiaire',
+  unclassified: 'route non classée', residential: 'rue de quartier', living_street: 'rue résidentielle', road: 'route', track: 'piste' };
+const roadType = (t) => ROAD_TYPE[String(t || '').replace('_link', '')] || t || 'route';
+const fmtDist = (m) => m >= 1000 ? (m / 1000).toLocaleString('fr-FR', { maximumFractionDigits: 2 }) + ' km' : Math.round(m) + ' m';
+
+// shortest distance between segment AB and segment CD (UTM metres), with the two closest points
+function segDist(a, b, c, d) {
+  const cross = (o, p, q) => (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0]);
+  const d1 = cross(c, d, a), d2 = cross(c, d, b), d3 = cross(a, b, c), d4 = cross(a, b, d);
+  if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) {
+    const t = d1 / (d1 - d2), p = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+    return { d: 0, p, q: p };
+  }
+  const near = (p, s, e) => {                                  // point p to segment s-e
+    const dx = e[0] - s[0], dy = e[1] - s[1], L2 = dx * dx + dy * dy;
+    const t = L2 ? Math.max(0, Math.min(1, ((p[0] - s[0]) * dx + (p[1] - s[1]) * dy) / L2)) : 0;
+    const q = [s[0] + t * dx, s[1] + t * dy];
+    return { d: Math.hypot(p[0] - q[0], p[1] - q[1]), q };
+  };
+  let best = null;
+  for (const [p, s, e, flip] of [[a, c, d, false], [b, c, d, false], [c, a, b, true], [d, a, b, true]]) {
+    const r = near(p, s, e);
+    if (!best || r.d < best.d) best = flip ? { d: r.d, p: r.q, q: p } : { d: r.d, p, q: r.q };
+  }
+  return best;
+}
+// outer rings of the building (else the parcel) of a record, in UTM
+function roadShape(r) {
+  let polys = typeof v3dPolys === 'function' ? v3dPolys(r.building_geom) : [];
+  let from = 'bâtiment';
+  if (!polys.length) { polys = typeof v3dPolys === 'function' ? v3dPolys(r.parcel_geom || (r.parcelle_geojson && JSON.parse(r.parcelle_geojson))) : []; from = 'parcelle'; }
+  const rings = [];
+  polys.forEach(g => (g.type === 'Polygon' ? [g.coordinates] : g.coordinates).forEach(p => p[0] && rings.push(p[0].map(([x, y]) => toUTM(x, y)))));
+  return rings.length ? { rings, from } : null;
+}
+async function overpass(q) {
+  let last;
+  for (const url of ROAD.servers) {
+    try {
+      const res = await _fetch(url, { method: 'POST', body: 'data=' + encodeURIComponent(q), headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
+      if (res.ok) return await res.json();
+      last = new Error('HTTP ' + res.status);
+    } catch (e) { last = e; }
+  }
+  throw last || new Error('service des routes injoignable');
+}
+// { from, near: {d, name, type, p, q}, main: {...} } — p on the building, q on the road (UTM)
+async function roadDistance(key, r) {
+  if (ROAD.cache[key]) return ROAD.cache[key];
+  const shape = roadShape(r);
+  if (!shape) throw new Error('pas de géométrie (bâtiment ou parcelle) pour mesurer');
+  const all = shape.rings.flat(), cx = all.reduce((t, p) => t + p[0], 0) / all.length, cy = all.reduce((t, p) => t + p[1], 0) / all.length;
+  const [lng, lat] = toWGS(cx, cy);
+  const q = `[out:json][timeout:25];(way(around:500,${lat},${lng})["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|road|track)(_link)?$"];` +
+            `way(around:4000,${lat},${lng})["highway"~"^(motorway|trunk|primary|secondary|tertiary)(_link)?$"];);out geom;`;
+  const j = await overpass(q);
+  const out = { from: shape.from, near: null, main: null };
+  (j.elements || []).forEach(w => {
+    if (!w.geometry || w.geometry.length < 2) return;
+    const pts = w.geometry.map(g => toUTM(g.lon, g.lat)), t = (w.tags || {}).highway, name = (w.tags || {}).name || (w.tags || {}).ref || '';
+    let best = null;
+    shape.rings.forEach(ring => {
+      for (let i = 0; i < ring.length - 1; i++) for (let k = 0; k < pts.length - 1; k++) {
+        const s = segDist(ring[i], ring[i + 1], pts[k], pts[k + 1]);
+        if (!best || s.d < best.d) best = s;
+      }
+    });
+    if (!best) return;
+    const hit = { d: best.d, p: best.p, q: best.q, name, type: t };
+    if (!out.near || hit.d < out.near.d) out.near = hit;
+    if (MAIN_RX.test(t) && (!out.main || hit.d < out.main.d)) out.main = hit;
+  });
+  ROAD.cache[key] = out;
+  return out;
+}
+// text block: distances, road names, and the setback of the urban certificate / of the permit
+function roadHTML(o, r, compact) {
+  const line = (lbl, h, col) => h
+    ? `<div><b style="color:${col}">${lbl} :</b> <b>${fmtDist(h.d)}</b> — ${esc(h.name || 'sans nom')} <small>(${esc(roadType(h.type))})</small></div>`
+    : `<div><b style="color:${col}">${lbl} :</b> ${lbl.startsWith('Route principale') ? 'aucune à moins de 4 km' : 'aucune à moins de 500 m'}</div>`;
+  let html = line('Route la plus proche', o.near, '#0284c7') + line('Route principale', o.main, '#ea580c');
+  const need = parseFloat(r && r.retrait_minimal_m), decl = parseFloat(r && r.recul_voies_publiques);
+  if (!compact && (need > 0 || decl > 0)) {
+    html += `<div style="margin-top:4px">${decl > 0 ? `Recul déclaré dans le permis : <b>${decl} m</b>. ` : ''}${need > 0 ? `Recul minimal exigé (certificat d'urbanisme) : <b>${need} m</b>.` : ''}</div>`;
+    if (need > 0 && o.near) html += o.near.d >= need
+      ? `<div style="color:#15803d;font-weight:700">✔ Le ${o.from} est à plus de ${need} m de l'axe de la route.</div>`
+      : `<div style="color:#b91c1c;font-weight:700">⚠️ Le ${o.from} est à moins de ${need} m de l'axe de la route : à vérifier sur le terrain.</div>`;
+  }
+  html += `<div class="doc-muted" style="font-size:11.5px;margin-top:3px">Mesuré depuis le ${o.from} jusqu'à l'axe de la route (OpenStreetMap, UTM 32N). Le bord de la chaussée est plus proche d'environ la moitié de sa largeur.</div>`;
+  return html;
+}
+// dashed lines on the 2D map: building -> nearest road (blue) and -> main road (orange)
+function drawRoadLines2D(o) {
+  ROAD.layer.clearLayers();
+  if (!map.hasLayer(ROAD.layer)) ROAD.layer.addTo(map);
+  const ll = (p) => { const [lng, lat] = toWGS(p[0], p[1]); return [lat, lng]; };
+  const b = L.latLngBounds([]);
+  [[o.near, '#0284c7', 'Route la plus proche'], [o.main, '#ea580c', 'Route principale']].forEach(([h, col, lbl]) => {
+    if (!h) return;
+    const a = ll(h.p), z = ll(h.q);
+    L.polyline([a, z], { color: col, weight: 4, dashArray: '8 6' }).bindTooltip(`${lbl} : ${fmtDist(h.d)}`, { permanent: true, direction: 'center', className: 'dist-label' }).addTo(ROAD.layer);
+    L.circleMarker(z, { radius: 6, color: '#fff', weight: 2, fillColor: col, fillOpacity: 1 }).bindPopup(`<b>${lbl}</b><br>${esc(h.name || 'sans nom')} (${esc(roadType(h.type))})<br>${fmtDist(h.d)}`).addTo(ROAD.layer);
+    b.extend(a).extend(z);
+  });
+  if (b.isValid()) map.fitBounds(b, { padding: [60, 60], maxZoom: 19 });
+}
+ROAD.clearBtn = L.control({ position: 'topright' });
+ROAD.clearBtn.onAdd = () => { const d = L.DomUtil.create('button', 'btn-details'); d.type = 'button'; d.textContent = '✕ Effacer les distances'; d.style.boxShadow = 'var(--shadow)'; d.onclick = () => { ROAD.layer.clearLayers(); map.removeControl(ROAD.clearBtn); }; return d; };
+function showRoadOnMap(key) {
+  const o = ROAD.cache[key]; if (!o) return;
+  closeModal(); drawRoadLines2D(o);
+  try { map.removeControl(ROAD.clearBtn); } catch (e) {} ROAD.clearBtn.addTo(map);
+}
+
+// Details window: a "Distance à la route" section under the compliance diagnosis (the window itself is not changed)
+const _showDetailsNoRoad = showDetails;
+showDetails = function (index) {
+  _showDetailsNoRoad(index);
+  const r = globalPermitData[index], body = $('modal-body');
+  if (!r || !body || !roadShape(r)) return;
+  const key = 'P' + (r.permis_id || r.numero_permis || index);
+  const box = document.createElement('div');
+  box.innerHTML = section('🛣️ Distance à la route (depuis le bâtiment)', `<div id="road-box" class="details-item" style="grid-column:span 2;line-height:1.6">⏳ Recherche des routes autour du bâtiment…</div>`, true);
+  const first = body.firstElementChild;
+  first ? first.after(box.firstElementChild) : body.prepend(box.firstElementChild);
+  roadDistance(key, r).then(o => {
+    if (!$('road-box')) return;
+    setHTML('road-box', roadHTML(o, r) + ((o.near || o.main) ? `<button class="btn-details" type="button" style="margin-top:6px" onclick="showRoadOnMap('${key}')">🗺️ Voir les distances sur la carte</button>` : ''));
+  }).catch(e => setHTML('road-box', `<span style="color:#b91c1c">❌ Mesure impossible : ${esc(e.message)}</span> <span class="doc-muted">(il faut une connexion Internet)</span>`));
+};
+
+// 3D view: distance in the card of a permit or of a file, and the dashed lines in 3D
+function v3dRoadLines(o) {
+  const m = V3D.map; if (!m) return;
+  const ll = (p) => toWGS(p[0], p[1]);
+  const feats = [];
+  [[o && o.near, '#38bdf8'], [o && o.main, '#fb923c']].forEach(([h, col]) => {
+    if (!h) return;
+    feats.push({ type: 'Feature', properties: { col }, geometry: { type: 'LineString', coordinates: [ll(h.p), ll(h.q)] } });
+    feats.push({ type: 'Feature', properties: { col }, geometry: { type: 'Point', coordinates: ll(h.q) } });
+  });
+  const data = { type: 'FeatureCollection', features: feats };
+  if (m.getSource('road-d')) { m.getSource('road-d').setData(data); return; }
+  m.addSource('road-d', { type: 'geojson', data });
+  m.addLayer({ id: 'road-d-line', type: 'line', source: 'road-d', filter: ['==', ['geometry-type'], 'LineString'], paint: { 'line-color': ['get', 'col'], 'line-width': 4, 'line-dasharray': [2, 1.5] } });
+  m.addLayer({ id: 'road-d-pt', type: 'circle', source: 'road-d', filter: ['==', ['geometry-type'], 'Point'], paint: { 'circle-color': ['get', 'col'], 'circle-radius': 6, 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } });
+}
+function v3dRoadFill(key, r) {
+  const el = () => $('v3d-road');
+  if (!el()) return;
+  roadDistance(key, r).then(o => { if (el()) { setHTML('v3d-road', roadHTML(o, r, true).replace(/<div class="doc-muted"[\s\S]*<\/div>$/, '<small style="color:#64748b">jusqu\'à l\'axe de la route (OSM)</small>')); v3dRoadLines(o); } })
+    .catch(e => { if (el()) setHTML('v3d-road', `<small style="color:#b91c1c">Distance à la route indisponible (${esc(e.message)})</small>`); });
+}
+const _v3dPermitPopup = v3dPermitPopup;
+v3dPermitPopup = function (p, at) {
+  _v3dPermitPopup(p, at);
+  const el = V3D.pop && V3D.pop.getElement && V3D.pop.getElement().querySelector('.v3d-pop');
+  if (!el) return;
+  el.insertAdjacentHTML('beforeend', '<div id="v3d-road" style="margin-top:6px;border-top:1px solid #e2e8f0;padding-top:5px;font-size:12px">⏳ Distance à la route…</div>');
+  const r = globalPermitData[+p.idx]; if (r) v3dRoadFill('P' + (r.permis_id || r.numero_permis || p.idx), r);
+};
+const _v3dDossierPopup = v3dDossierPopup;
+v3dDossierPopup = function (p, at) {
+  _v3dDossierPopup(p, at);
+  const el = V3D.pop && V3D.pop.getElement && V3D.pop.getElement().querySelector('.v3d-pop');
+  const d = DOS.list.find(x => x.dossier_id === +p.did);
+  if (!el || !d) return;
+  el.insertAdjacentHTML('beforeend', '<div id="v3d-road" style="margin-top:6px;border-top:1px solid #e2e8f0;padding-top:5px;font-size:12px">⏳ Distance à la route…</div>');
+  v3dRoadFill('D' + d.dossier_id, { parcelle_geojson: typeof d.parcelle_geojson === 'string' ? d.parcelle_geojson : JSON.stringify(d.parcelle_geojson) });
+};
+
+
+// ---------- 19. Navigation pad of the 3D view (compass ring, joystick, tilt, zoom, relief) ----------
+// Ring: drag around to turn the view (the N always shows north). Joystick: hold and push
+// up / down to tilt (see the hills), left / right to turn. Buttons: tilt, zoom, walker view, full screen.
+const PAD_CSS = `
+  #v3d-pad { position: absolute; right: 14px; bottom: 30px; z-index: 3; width: 170px; user-select: none; -webkit-user-select: none; font: 12px system-ui, sans-serif; color: #0f172a; }
+  #v3d-pad .ptop { display: flex; justify-content: space-between; margin-bottom: 6px; }
+  #v3d-pad .pb { width: 32px; height: 32px; border: 0; border-radius: 9px; background: rgba(255,255,255,.93); box-shadow: 0 3px 10px rgba(0,0,0,.35); font-size: 16px; font-weight: 700; cursor: pointer; display: grid; place-items: center; color: #0f172a; padding: 0; }
+  #v3d-pad .pb:active { background: #0f172a; color: #fff; }
+  #v3d-pad .wheel { position: relative; width: 170px; height: 170px; touch-action: none; }
+  #v3d-pad .wheel svg { position: absolute; inset: 0; filter: drop-shadow(0 3px 8px rgba(0,0,0,.45)); }
+  #v3d-pad .ring { cursor: grab; } #v3d-pad .ring:active { cursor: grabbing; }
+  #v3d-pad .corner { position: absolute; }
+  #v3d-pad .tl { left: 0; top: 0; } #v3d-pad .bl { left: 0; bottom: 0; } #v3d-pad .tr { right: 0; top: 0; } #v3d-pad .br { right: 0; bottom: 0; }
+  #v3d-pad .pinfo { margin-top: 6px; background: rgba(255,255,255,.93); border-radius: 9px; padding: 5px 8px; box-shadow: 0 3px 10px rgba(0,0,0,.3); }
+  #v3d-pad .pinfo label { display: flex; align-items: center; gap: 6px; margin-top: 3px; font-weight: 600; }
+  #v3d-pad .pinfo input { flex: 1; min-width: 0; }
+  #v3d-pad.folded .wheel, #v3d-pad.folded .pinfo { display: none; }
+  #v3d-tools { bottom: 300px !important; }
+  #v3d-pad.folded ~ #v3d-tools { bottom: 80px !important; }
+  @media (max-width: 640px) { #v3d-pad { transform: scale(.82); transform-origin: right bottom; right: 8px; bottom: 70px; } #v3d-tools { bottom: 330px !important; } }`;
+
+function v3dPad() {
+  if ($('v3d-pad') || !$('view3d')) return;
+  const st = document.createElement('style'); st.textContent = PAD_CSS; document.head.appendChild(st);
+  const C = 85;                                                     // centre of the wheel (px)
+  const pad = document.createElement('div'); pad.id = 'v3d-pad';
+  pad.innerHTML = `
+    <div class="ptop">
+      <button class="pb" type="button" data-a="fold" title="Réduire / afficher le pavé">▾</button>
+      <button class="pb" type="button" data-a="full" title="Plein écran">⛶</button>
+      <button class="pb" type="button" data-a="walk" title="Vue piéton (au niveau de la rue)">🚶</button>
+      <button class="pb" type="button" data-a="top" title="Vue du dessus (2D)">⊡</button>
+    </div>
+    <div class="wheel">
+      <svg viewBox="0 0 170 170" width="170" height="170">
+        <defs><radialGradient id="knobG" cx="40%" cy="35%" r="70%"><stop offset="0" stop-color="#ffffff"/><stop offset=".7" stop-color="#e2e8f0"/><stop offset="1" stop-color="#94a3b8"/></radialGradient></defs>
+        <g class="ring">
+          <circle cx="${C}" cy="${C}" r="70" fill="rgba(15,23,42,.25)" stroke="#ffffff" stroke-width="16" opacity=".95"/>
+          <g id="pad-compass">
+            <polygon points="${C},6 ${C - 9},24 ${C + 9},24" fill="#dc2626"/>
+            <text x="${C}" y="40" text-anchor="middle" font-size="11" font-weight="800" fill="#dc2626">N</text>
+            <polygon points="${C},164 ${C - 7},150 ${C + 7},150" fill="#475569"/>
+            <polygon points="6,${C} 20,${C - 7} 20,${C + 7}" fill="#475569"/>
+            <polygon points="164,${C} 150,${C - 7} 150,${C + 7}" fill="#475569"/>
+          </g>
+        </g>
+        <circle cx="${C}" cy="${C}" r="44" fill="none" stroke="#ffffff" stroke-width="7" opacity=".9"/>
+        <circle id="pad-knob" cx="${C}" cy="${C}" r="26" fill="url(#knobG)" stroke="#cbd5e1" stroke-width="1.5" style="cursor:pointer"/>
+      </svg>
+      <button class="pb corner tl" type="button" data-a="tiltup" title="Incliner davantage (voir le relief)">↑</button>
+      <button class="pb corner bl" type="button" data-a="tiltdown" title="Redresser la vue">↓</button>
+      <button class="pb corner tr" type="button" data-a="zin" title="Zoom avant">＋</button>
+      <button class="pb corner br" type="button" data-a="zout" title="Zoom arrière">－</button>
+    </div>
+    <div class="pinfo">
+      <div id="pad-read">Cap 0° · Inclinaison 60°</div>
+      <label title="0 = sans relief">⛰️ Relief <input id="pad-relief" type="range" min="0" max="3" step="0.1" value="${V3D.terrain ? (V3D.exag || 1.4) : 0}"> <span id="pad-relief-v">${V3D.terrain ? '×' + (V3D.exag || 1.4) : 'off'}</span></label>
+    </div>`;
+  $('view3d').insertBefore(pad, $('v3d-tools'));
+  const m = () => V3D.map;
+  const stop = () => v3dRotate(false);
+  // readout and compass follow the camera
+  const sync = () => {
+    const M = m(); if (!M) return;
+    const b = (M.getBearing() % 360 + 360) % 360;
+    const g = $('pad-compass'); if (g) g.setAttribute('transform', `rotate(${-b} ${C} ${C})`);
+    setHTML('pad-read', `Cap ${Math.round(b)}° · Inclinaison ${Math.round(M.getPitch())}° · Zoom ${M.getZoom().toFixed(1)}`);
+  };
+  const bind = () => { const M = m(); if (!M || M._padBound) return; M._padBound = true; M.on('rotate', sync); M.on('pitch', sync); M.on('zoom', sync); sync(); };
+  bind(); V3D.padSync = () => { bind(); sync(); };
+  // buttons
+  pad.querySelectorAll('[data-a]').forEach(b => b.addEventListener('click', () => {
+    const M = m(); if (!M && b.dataset.a !== 'fold') return; stop();
+    switch (b.dataset.a) {
+      case 'fold': pad.classList.toggle('folded'); b.textContent = pad.classList.contains('folded') ? '▴' : '▾'; break;
+      case 'full': document.fullscreenElement ? document.exitFullscreen() : $('view3d').requestFullscreen && $('view3d').requestFullscreen().then(() => setTimeout(() => M.resize(), 200)); break;
+      case 'walk': M.easeTo({ pitch: 78, zoom: Math.max(M.getZoom(), 18.2), duration: 1200 }); break;
+      case 'top': M.easeTo({ pitch: 0, bearing: 0, duration: 900 }); break;
+      case 'tiltup': M.easeTo({ pitch: Math.min(80, M.getPitch() + 10), duration: 350 }); break;
+      case 'tiltdown': M.easeTo({ pitch: Math.max(0, M.getPitch() - 10), duration: 350 }); break;
+      case 'zin': M.zoomIn({ duration: 350 }); break;
+      case 'zout': M.zoomOut({ duration: 350 }); break;
+    }
+  }));
+  document.addEventListener('fullscreenchange', () => setTimeout(() => m() && m().resize(), 150));
+  // ring and joystick
+  const wheel = pad.querySelector('.wheel'), knob = $('pad-knob');
+  let mode = null, a0 = 0, b0 = 0, vx = 0, vy = 0, raf = null;
+  const at = (e) => { const r = wheel.getBoundingClientRect(), k = r.width / 170; return [(e.clientX - r.left) / k - C, (e.clientY - r.top) / k - C]; };
+  const loop = () => {
+    const M = m(); if (!M || mode !== 'stick') { raf = null; return; }
+    if (Math.abs(vx) > 2) M.setBearing(M.getBearing() + vx * 0.06);
+    if (Math.abs(vy) > 2) M.setPitch(Math.max(0, Math.min(80, M.getPitch() - vy * 0.045)));
+    raf = requestAnimationFrame(loop);
+  };
+  wheel.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('button') || !m()) return;
+    const [x, y] = at(e), d = Math.hypot(x, y);
+    if (d > 88) return;
+    stop(); wheel.setPointerCapture(e.pointerId); e.preventDefault();
+    if (d >= 50) { mode = 'ring'; a0 = Math.atan2(y, x) * 180 / Math.PI; b0 = m().getBearing(); }
+    else { mode = 'stick'; vx = x; vy = y; if (!raf) raf = requestAnimationFrame(loop); }
+  });
+  wheel.addEventListener('pointermove', (e) => {
+    if (!mode) return;
+    const [x, y] = at(e);
+    if (mode === 'ring') { const a = Math.atan2(y, x) * 180 / Math.PI; m().setBearing(b0 - (a - a0)); }
+    else { const d = Math.hypot(x, y), k = d > 30 ? 30 / d : 1; vx = x * k; vy = y * k; knob.setAttribute('cx', C + vx); knob.setAttribute('cy', C + vy); }
+  });
+  const end = () => { mode = null; vx = vy = 0; knob.setAttribute('cx', C); knob.setAttribute('cy', C); };
+  wheel.addEventListener('pointerup', end); wheel.addEventListener('pointercancel', end); wheel.addEventListener('lostpointercapture', end);
+  // relief: 0 = flat, then the hills exaggerated up to ×3 (with hill shading)
+  $('pad-relief').addEventListener('input', (e) => {
+    const v = +e.target.value;
+    V3D.exag = v || 1.4; V3D.terrain = v > 0;
+    const ck = $('v3d-terrain'); if (ck) ck.checked = V3D.terrain;
+    setHTML('pad-relief-v', v > 0 ? '×' + v.toFixed(1) : 'off');
+    v3dTerrain();
+  });
+  // the "Relief" box of the panel moves the slider too
+  const ck = $('v3d-terrain');
+  if (ck) ck.addEventListener('change', () => { const s = $('pad-relief'); if (s) { s.value = ck.checked ? (V3D.exag || 1.4) : 0; setHTML('pad-relief-v', ck.checked ? '×' + (+s.value).toFixed(1) : 'off'); } });
+}
+const _open3DNoPad = open3D;
+open3D = async function (open) {
+  await _open3DNoPad(open);
+  if (open && V3D.map) { v3dPad(); if (V3D.padSync) V3D.padSync(); }
+};
+
+
+// ---------- 20. Scanned documents beside the map (for inspectors in the field) ----------
+// Tapping a building (2D popup or 3D card) -> "📎 Documents scannés" opens a side panel next to the map:
+// the 3D view / map stays visible. Pages: thumbnails, large view, zoom, rotate, previous / next (or swipe).
+// Same archive and same rules as the Details window: staff see every file; the public sees the documents
+// of a permit only after the owner's NUI was typed in Détails (rows not "_public").
+const DSIDE = { list: [], i: 0, z: 1, rot: 0, t: null };
+const DSIDE_CSS = `
+  #doc-side { position: fixed; top: 0; right: 0; bottom: 0; width: min(470px, 46vw); z-index: 2700; background: #0f172a; color: #fff; display: none; flex-direction: column; box-shadow: -8px 0 30px rgba(0,0,0,.45); font: 13px system-ui, sans-serif; }
+  #doc-side.open { display: flex; }
+  #doc-side .dh { display: flex; align-items: center; gap: 8px; padding: 10px 12px; background: #1e293b; }
+  #doc-side .dh b { font-size: 14px; } #doc-side .dh small { display: block; color: #cbd5e1; font-size: 12px; }
+  #doc-side .dh > div { flex: 1; min-width: 0; }
+  #doc-side .x { border: 0; background: #334155; color: #fff; border-radius: 9px; width: 36px; height: 36px; font-size: 17px; cursor: pointer; }
+  #doc-side .thumbs { display: flex; gap: 6px; overflow-x: auto; padding: 8px 10px; background: #111827; min-height: 74px; }
+  #doc-side .th { flex: none; width: 56px; height: 58px; border: 2px solid transparent; border-radius: 6px; background: #fff; overflow: hidden; cursor: pointer; display: grid; place-items: center; color: #b91c1c; font-weight: 800; font-size: 12px; padding: 0; }
+  #doc-side .th.on { border-color: #facc15; } #doc-side .th img { width: 100%; height: 100%; object-fit: cover; }
+  #doc-side .view { flex: 1; position: relative; overflow: auto; background: #020617; touch-action: pan-x pan-y pinch-zoom; }
+  #doc-side .view img { display: block; margin: auto; transform-origin: center center; transition: transform .2s; max-width: 100%; }
+  #doc-side .view iframe { width: 100%; height: 100%; border: 0; background: #fff; }
+  #doc-side .nav { position: absolute; top: 50%; transform: translateY(-50%); border: 0; background: rgba(15,23,42,.7); color: #fff; width: 40px; height: 56px; font-size: 24px; cursor: pointer; z-index: 2; }
+  #doc-side .nav.l { left: 0; border-radius: 0 10px 10px 0; } #doc-side .nav.r { right: 0; border-radius: 10px 0 0 10px; }
+  #doc-side .bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px 10px; background: #1e293b; }
+  #doc-side .bar button, #doc-side .bar a { border: 0; background: #334155; color: #fff; border-radius: 8px; padding: 7px 10px; font-weight: 700; cursor: pointer; text-decoration: none; font-size: 13px; }
+  #doc-side .cap { flex: 1 1 100%; color: #cbd5e1; font-size: 12px; }
+  #doc-side .msg { padding: 18px; color: #e2e8f0; line-height: 1.5; }
+  body.docside-open #view3d #v3d-pad, body.docside-open #view3d #v3d-tools, body.docside-open #view3d #v3d-close { right: calc(min(470px, 46vw) + 14px) !important; }
+  body.docside-open:not(:has(#view3d.open)) .fabs, body.docside-open:not(:has(#view3d.open)) .leaflet-right { margin-right: min(470px, 46vw); }
+  .v3d-pop .docbtn { background: #1d4ed8 !important; margin-right: 4px; }
+  @media (max-width: 768px) { #doc-side { top: auto; left: 0; width: auto; height: 62vh; border-radius: 16px 16px 0 0; }
+    body.docside-open #view3d #v3d-pad, body.docside-open #view3d #v3d-tools { display: none; } }`;
+function docSideSetup() {
+  if ($('doc-side')) return;
+  const st = document.createElement('style'); st.textContent = DSIDE_CSS; document.head.appendChild(st);
+  const el = document.createElement('aside'); el.id = 'doc-side'; el.setAttribute('aria-label', 'Documents scannés');
+  el.innerHTML = `<div class="dh"><div><b id="ds-title">Documents scannés</b><small id="ds-sub"></small></div><button class="x" type="button" title="Fermer">✕</button></div>
+    <div class="thumbs" id="ds-thumbs"></div>
+    <div class="view" id="ds-view"></div>
+    <div class="bar"><button type="button" data-z="1.25" title="Agrandir">＋</button><button type="button" data-z="0.8" title="Réduire">－</button>
+      <button type="button" data-r="1" title="Tourner la page">⟳</button><button type="button" data-fit title="Page entière">⤢ Ajuster</button>
+      <a id="ds-open" target="_blank" rel="noopener">↗ Ouvrir</a><a id="ds-dl">⬇</a><span class="cap" id="ds-cap"></span></div>`;
+  document.body.appendChild(el);
+  el.querySelector('.x').onclick = () => closeDocSide();
+  el.querySelectorAll('[data-z]').forEach(b => b.onclick = () => { DSIDE.z = Math.max(0.4, Math.min(6, DSIDE.z * +b.dataset.z)); dsTransform(); });
+  el.querySelector('[data-r]').onclick = () => { DSIDE.rot = (DSIDE.rot + 90) % 360; dsTransform(); };
+  el.querySelector('[data-fit]').onclick = () => { DSIDE.z = 1; DSIDE.rot = 0; dsTransform(); };
+  document.addEventListener('keydown', (e) => {
+    if (!el.classList.contains('open')) return;
+    if (e.key === 'ArrowRight') dsShow(DSIDE.i + 1); else if (e.key === 'ArrowLeft') dsShow(DSIDE.i - 1);
+  });
+  // swipe left / right to change page (when the page is not zoomed)
+  let x0 = null;
+  const v = $('ds-view');
+  v.addEventListener('pointerdown', (e) => { x0 = DSIDE.z === 1 ? e.clientX : null; });
+  v.addEventListener('pointerup', (e) => { if (x0 !== null && Math.abs(e.clientX - x0) > 60) dsShow(DSIDE.i + (e.clientX < x0 ? 1 : -1)); x0 = null; });
+}
+function dsTransform() { const img = $('ds-view') && $('ds-view').querySelector('img'); if (img) { img.style.transform = `rotate(${DSIDE.rot}deg) scale(${DSIDE.z})`; img.style.maxWidth = DSIDE.z === 1 && !DSIDE.rot ? '100%' : 'none'; } }
+function dsShow(i) {
+  const L0 = DSIDE.list; if (!L0.length) return;
+  DSIDE.i = (i + L0.length) % L0.length; DSIDE.z = 1; DSIDE.rot = 0;
+  const d = L0[DSIDE.i], img = d.mime_type.startsWith('image/') && d.mime_type !== 'image/tiff';
+  const nav = L0.length > 1 ? '<button class="nav l" type="button" onclick="dsShow(DSIDE.i - 1)">‹</button><button class="nav r" type="button" onclick="dsShow(DSIDE.i + 1)">›</button>' : '';
+  setHTML('ds-view', nav + (img ? `<img src="${docUrl(d)}" alt="${esc(d.type_document)}" draggable="false">`
+    : d.mime_type === 'application/pdf' ? `<iframe src="${docUrl(d)}#view=FitH" title="${esc(d.nom_fichier)}"></iframe>`
+    : `<div class="msg">Ce format (${esc(d.mime_type)}) ne s'affiche pas ici : utilisez ↗ Ouvrir.</div>`));
+  $('ds-open').href = docUrl(d); $('ds-dl').href = docUrl(d, true);
+  setHTML('ds-cap', `${DSIDE.i + 1} / ${L0.length} · <b>${esc(d.type_document)}</b> · ${esc(d.nom_fichier)}${d.date_scan ? ' · ' + new Date(d.date_scan).toLocaleDateString('fr-FR') : ''}${d.commentaire ? ' · <em>' + esc(d.commentaire) + '</em>' : ''}`);
+  document.querySelectorAll('#ds-thumbs .th').forEach((t, k) => t.classList.toggle('on', k === DSIDE.i));
+  const on = document.querySelector('#ds-thumbs .th.on'); if (on) on.scrollIntoView({ inline: 'center', block: 'nearest' });
+}
+function closeDocSide() { const el = $('doc-side'); if (el) el.classList.remove('open'); document.body.classList.remove('docside-open'); setTimeout(() => { map.invalidateSize(); if (V3D.map) V3D.map.resize(); }, 50); }
+// t = { kind: 'permis' | 'dossier', id, title, sub, locked }
+async function docSide(t) {
+  docSideSetup();
+  DSIDE.t = t; DSIDE.list = [];
+  $('doc-side').classList.add('open'); document.body.classList.add('docside-open');
+  setHTML('ds-title', esc(t.title)); setHTML('ds-sub', esc(t.sub || '')); setHTML('ds-thumbs', ''); setHTML('ds-cap', '');
+  if (t.locked) { setHTML('ds-view', `<div class="msg">🔒 Les documents de ce permis sont protégés.<br>Connectez-vous (administration) ou ouvrez <b>Détails</b> et saisissez le <b>NUI du propriétaire</b>.</div>`); return; }
+  if (!t.id) { setHTML('ds-view', '<div class="msg">Ce bâtiment n\'a pas de numéro de permis dans la base : aucun document ne peut y être attaché.</div>'); return; }
+  setHTML('ds-view', '<div class="msg">⏳ Chargement des documents scannés…</div>');
+  try {
+    const res = await fetch(`${API_BASE}/api/${t.kind === 'dossier' ? 'dossiers' : 'permits'}/${t.id}/documents`);
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(res.status === 401 || res.status === 403 ? 'accès réservé : connectez-vous (administration) ou saisissez le NUI du propriétaire dans Détails' : (j.error || 'erreur ' + res.status));
+    DSIDE.list = j.documents || [];
+    if (!DSIDE.list.length) { setHTML('ds-view', `<div class="msg">Aucun document scanné pour ce ${t.kind === 'dossier' ? 'dossier' : 'permis'}.${isStaffUser() ? '<br>Ajoutez-les dans <b>Détails → Documents scannés</b> (📷 caméra ou fichier).' : ''}</div>`); return; }
+    setHTML('ds-thumbs', DSIDE.list.map((d, k) => {
+      const img = d.mime_type.startsWith('image/') && d.mime_type !== 'image/tiff';
+      return `<button class="th" type="button" title="${esc(d.type_document)}" onclick="dsShow(${k})">${img ? `<img src="${docUrl(d)}" loading="lazy" alt="">` : (d.mime_type === 'application/pdf' ? 'PDF' : 'DOC')}</button>`;
+    }).join(''));
+    if (t.kind === 'permis') DOCS.counts[t.id] = DSIDE.list.length;
+    dsShow(0);
+  } catch (e) { setHTML('ds-view', `<div class="msg" style="color:#fecaca">❌ ${esc(e.message)}</div>`); }
+}
+// from a permit of the register (2D popup, details…)
+function openDocSide(idx) {
+  const r = globalPermitData[idx]; if (!r) return;
+  map.closePopup();
+  docSide({ kind: 'permis', id: r.permis_id, title: `📎 Permis ${na(r.numero_permis)}`, sub: `${holderOf(r)}${r.map_quartier ? ' · ' + r.map_quartier : ''}${r.map_commune ? ' · ' + r.map_commune : ''}`, locked: !!r._public && !isStaffUser() });
+}
+// from a file of the register (stand-by / refused)
+function openDocSideDossier(id) {
+  const d = DOS.list.find(x => x.dossier_id === id); if (!d) return;
+  docSide({ kind: 'dossier', id, title: `📎 Dossier ${d.numero_dossier || ''}`, sub: `${d.proprietaire_nom || ''}${d.quartier ? ' · ' + d.quartier : ''}` });
+}
+// 2D: link in the building popup
+const _popupHTMLNoDocs = popupHTML;
+popupHTML = function (title, color, r, comp, raw, idx) {
+  const n = DOCS.counts[r.permis_id];
+  return _popupHTMLNoDocs(title, color, r, comp, raw, idx).replace(/<\/div>\s*$/,
+    ` · <a href="#" onclick="openDocSide(${idx}); return false;">📎 Documents scannés${n ? ' (' + n + ')' : ''}</a></div>`);
+};
+// 3D: button in the card of a permit and of a deposited file
+const _v3dPermitPopupNoDocs = v3dPermitPopup;
+v3dPermitPopup = function (p, at) {
+  _v3dPermitPopupNoDocs(p, at);
+  const el = V3D.pop && V3D.pop.getElement && V3D.pop.getElement().querySelector('.v3d-pop button');
+  const r = globalPermitData[+p.idx];
+  if (!el || !r) return;
+  const n = DOCS.counts[r.permis_id];
+  el.insertAdjacentHTML('beforebegin', `<button type="button" class="docbtn" onclick="openDocSide(${+p.idx})">📎 Documents scannés${n ? ' (' + n + ')' : ''}</button>`);
+};
+const _v3dDossierPopupNoDocs = v3dDossierPopup;
+v3dDossierPopup = function (p, at) {
+  _v3dDossierPopupNoDocs(p, at);
+  const box = V3D.pop && V3D.pop.getElement && V3D.pop.getElement().querySelector('.v3d-pop');
+  const d = DOS.list.find(x => x.dossier_id === +p.did);
+  if (!box || !d) return;
+  const last = [...box.querySelectorAll(':scope > button')].pop();
+  const html = `<button type="button" class="docbtn" onclick="openDocSideDossier(${d.dossier_id})">📎 Documents du dossier${d.nb_docs ? ' (' + d.nb_docs + ')' : ''}</button>`;
+  last ? last.insertAdjacentHTML('beforebegin', html) : box.insertAdjacentHTML('beforeend', html);
+};
+// the panel closes with the 3D view only if the user closes it himself; Escape closes the panel first
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('doc-side') && $('doc-side').classList.contains('open')) { e.stopImmediatePropagation(); closeDocSide(); } }, true);
