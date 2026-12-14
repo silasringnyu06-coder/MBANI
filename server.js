@@ -284,7 +284,7 @@ const PERSONAL = ['proprietaire_nui', 'proprietaire_telephone', 'proprietaire_em
   'sexe', 'cni', 'co_owners', 'titre_foncier', 'num_tit_foncier_mère', 'num_tit_foncier_mere', 'title_rec_no', 'prop_cert_no',
   'prop_cert_date', 'qualite_demandeur', 'code_personnel'];
 // Version check: open /api/version in the browser to see which server.js is running
-app.get('/api/version', (req, res) => res.json({ version: 38, app: 'MBANI WebGIS', admin_configured: !!(process.env.ADMIN_USER && process.env.ADMIN_CODE), token_secret: !!process.env.TOKEN_SECRET }));
+app.get('/api/version', (req, res) => res.json({ version: 40, app: 'MBANI WebGIS', admin_configured: !!(process.env.ADMIN_USER && process.env.ADMIN_CODE), token_secret: !!process.env.TOKEN_SECRET }));
 
 app.get('/api/public/permits', (req, res) => sendPublicPermits(res));
 async function sendPublicPermits(res) {
@@ -1464,31 +1464,60 @@ app.post('/api/dossiers/:id/accorder', requireAdmin, async (req, res) => {
     if (!owner && d.cni) owner = (await C('SELECT * FROM proprietaire WHERE upper(cni) = upper($1) LIMIT 1', [d.cni])).rows[0];
     if (!owner) owner = (await C(`INSERT INTO proprietaire (nom_complet, nui, telephone, email, adresse, cni)
         VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`, [d.proprietaire_nom, d.nui, d.telephone, d.email, d.adresse, d.cni])).rows[0];
-    // 2. the building permit (the parcel polygon is drawn later in QGIS and linked by parcelle_id)
-    const permit = (await C(`INSERT INTO permis_construire (proprietaire_id, numero_permis, arrondissement, arrete_number,
-          nature_travaux, usage_bati, nombre_planchers, status, input_database_date, issue_date, date_depot, dossier_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, 'Délivré', CURRENT_DATE, $8, $9, $10) RETURNING *`,
-      [owner.proprietaire_id, num, d.arrondissement, arrete_number ? String(arrete_number).slice(0, 60) : null,
-       d.nature_travaux, d.usage_bati, d.nombre_niveaux, date, d.date_depot, id])).rows[0];
-    // 3. the file keeps the link; its scanned documents follow the permit
+    // 2. the parcel, from the boundary marks typed in the file (largest polygon, in UTM 32N like the other parcels).
+    //    Without bornes in the file, the parcel is drawn later in QGIS and linked by parcelle_id, as before.
+    let parcel = null;
+    if (d.parcelle_geojson) {
+      try {
+        let plotNo = ('DOS-' + (d.numero_dossier || id)).slice(0, 40);
+        if ((await C('SELECT 1 FROM parcelle WHERE plot_no = $1', [plotNo])).rows.length) plotNo = (plotNo + '-' + Date.now().toString(36)).slice(0, 50);
+        let tf = d.titre_foncier ? String(d.titre_foncier).slice(0, 30) : null;
+        if (tf && (await C('SELECT 1 FROM parcelle WHERE titre_foncier = $1', [tf])).rows.length) tf = null;   // the title is unique in the table
+        parcel = (await C(`INSERT INTO parcelle (proprietaire_id, plot_no, arrondissement, quartier, lieu_dit, cadastral_area, titre_foncier, geom)
+            SELECT $1, $2, $3, $4, $5, $6, $7, g.geom
+              FROM ST_Dump(ST_Transform(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($8::text), 4326)), 32632)) AS g
+             WHERE GeometryType(g.geom) = 'POLYGON' ORDER BY ST_Area(g.geom) DESC LIMIT 1
+          RETURNING *, ST_AsText(geom) AS wkt`,
+          [owner.proprietaire_id, plotNo, d.arrondissement ? String(d.arrondissement).slice(0, 30) : null, d.quartier ? String(d.quartier).slice(0, 50) : null,
+           d.lieu_dit ? String(d.lieu_dit).slice(0, 80) : null, d.superficie_m2 ? String(d.superficie_m2).slice(0, 50) : null, tf,
+           typeof d.parcelle_geojson === 'string' ? d.parcelle_geojson : JSON.stringify(d.parcelle_geojson)])).rows[0] || null;
+      } catch (e) { console.warn('Accorder: parcel not created from the bornes:', e.message); parcel = null; }
+    }
+    // 3. the building permit, linked to its parcel when there is one
+    let permit;
+    try {
+      permit = (await C(`INSERT INTO permis_construire (proprietaire_id, numero_permis, arrondissement, arrete_number,
+            nature_travaux, usage_bati, nombre_planchers, status, input_database_date, issue_date, date_depot, dossier_id, parcelle_id)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, 'Délivré', CURRENT_DATE, $8, $9, $10, $11) RETURNING *`,
+        [owner.proprietaire_id, num, d.arrondissement, arrete_number ? String(arrete_number).slice(0, 60) : null,
+         d.nature_travaux, d.usage_bati, d.nombre_niveaux, date, d.date_depot, id, parcel ? parcel.parcelle_id : null])).rows[0];
+    } catch (e) {
+      if (parcel) await C('DELETE FROM parcelle WHERE parcelle_id = $1', [parcel.parcelle_id]).catch(() => {});   // no orphan parcel
+      throw e;
+    }
+    // 4. the file keeps the link; its scanned documents follow the permit
     await docQuery(`UPDATE instruction.dossier SET decision = 'Accordé', date_decision = $2, permis_id = $3, numero_permis = $4,
         motif_decision = $5, date_maj = now() WHERE dossier_id = $1`, [id, date, permit.permis_id, num, observation ? String(observation).slice(0, 500) : null]);
     await docQuery('UPDATE document_scan SET permis_id = $1 WHERE dossier_id = $2', [permit.permis_id, id]).catch(() => {});
-    // 4. same lines (same numbers) in the local database, when it is reachable
+    // 5. same lines (same numbers) in the local database, when it is reachable
     let local = false;
     try {
       await db.localQuery(`INSERT INTO proprietaire (proprietaire_id, nom_complet, nui, telephone, email, adresse, cni)
         VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (proprietaire_id) DO NOTHING`,
         [owner.proprietaire_id, owner.nom_complet, owner.nui, owner.telephone, owner.email, owner.adresse, owner.cni]);
+      if (parcel) await db.localQuery(`INSERT INTO parcelle (parcelle_id, proprietaire_id, plot_no, arrondissement, quartier, lieu_dit, cadastral_area, titre_foncier, geom)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, ST_GeomFromText($9, 32632)) ON CONFLICT (parcelle_id) DO NOTHING`,
+        [parcel.parcelle_id, owner.proprietaire_id, parcel.plot_no, parcel.arrondissement, parcel.quartier, parcel.lieu_dit, parcel.cadastral_area, parcel.titre_foncier, parcel.wkt]);
       await db.localQuery(`INSERT INTO permis_construire (permis_id, proprietaire_id, numero_permis, arrondissement, arrete_number,
-          nature_travaux, usage_bati, nombre_planchers, status, input_database_date, issue_date, date_depot, dossier_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (permis_id) DO NOTHING`,
+          nature_travaux, usage_bati, nombre_planchers, status, input_database_date, issue_date, date_depot, dossier_id, parcelle_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT (permis_id) DO NOTHING`,
         [permit.permis_id, owner.proprietaire_id, num, permit.arrondissement, permit.arrete_number, permit.nature_travaux,
-         permit.usage_bati, permit.nombre_planchers, permit.status, permit.input_database_date, permit.issue_date, permit.date_depot, id]);
+         permit.usage_bati, permit.nombre_planchers, permit.status, permit.input_database_date, permit.issue_date, permit.date_depot, id, permit.parcelle_id]);
       local = true;
     } catch (e) { /* no local database (Render) or offline: "Copier la base locale" / migrate keeps them in step later */ }
-    logEvent(req, 'dossier accordé → permis', permit.permis_id, `${d.numero_dossier} → permis ${num}`);
-    res.json({ dossier: await getDossier(id), permis_id: permit.permis_id, proprietaire_id: owner.proprietaire_id, saved_cloud: true, saved_local: local });
+    logEvent(req, 'dossier accordé → permis', permit.permis_id, `${d.numero_dossier} → permis ${num}${parcel ? ' (parcelle ' + parcel.plot_no + ')' : ''}`);
+    res.json({ dossier: await getDossier(id), permis_id: permit.permis_id, proprietaire_id: owner.proprietaire_id, parcelle_id: parcel ? parcel.parcelle_id : null,
+      parcel_created: !!parcel, saved_cloud: true, saved_local: local });
   } catch (e) {
     res.status(503).json({ error: 'Supabase injoignable ou refus de la base : le permis n\'a pas été créé. Réessayez quand la connexion revient.', details: e.message });
   }
