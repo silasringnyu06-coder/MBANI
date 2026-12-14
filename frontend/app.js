@@ -3869,3 +3869,136 @@ v3dDossierPopup = function (p, at) {
 };
 // the panel closes with the 3D view only if the user closes it himself; Escape closes the panel first
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('doc-side') && $('doc-side').classList.contains('open')) { e.stopImmediatePropagation(); closeDocSide(); } }, true);
+
+
+// ---------- 21. QR codes: scan to open the WebGIS, or one permit directly ----------
+// ⋮ menu > "📱 QR code": QR of the address of this page (scan with a phone camera -> the WebGIS opens),
+// or of one permit (?permis=N°) that opens the map on that building, optionally in 3D (&vue=3d).
+// The QR is made in the browser (qrcode-generator, from the CDN); fallback: image from api.qrserver.com.
+// The link given to the QR is the address of THIS page, so it follows wherever the site is hosted.
+const QR = { lib: null };
+const pageLink = () => location.origin + location.pathname;
+const permitLink = (num, in3d) => `${pageLink()}?permis=${encodeURIComponent(num)}${in3d ? '&vue=3d' : ''}`;
+function qrLoad() {
+  if (window.qrcode) return Promise.resolve(window.qrcode);
+  if (QR.lib) return QR.lib;
+  QR.lib = new Promise((ok, ko) => { const s = document.createElement('script'); s.src = 'https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js';
+    s.onload = () => ok(window.qrcode); s.onerror = () => { QR.lib = null; ko(new Error('qr')); }; document.head.appendChild(s); });
+  return QR.lib;
+}
+async function qrImage(text, size = 8) {
+  try { const q = (await qrLoad())(0, 'M'); q.addData(text); q.make(); return q.createDataURL(size, 4); }
+  catch (e) { return `https://api.qrserver.com/v1/create-qr-code/?size=360x360&margin=12&data=${encodeURIComponent(text)}`; }
+}
+function qrSetup() {
+  if ($('qr-dialog')) return;
+  const st = document.createElement('style');
+  st.textContent = `#qr-dialog { position: fixed; inset: 0; z-index: 3600; background: rgba(15,23,42,.55); display: none; align-items: center; justify-content: center; padding: 16px; }
+    #qr-dialog.open { display: flex; } #qr-dialog .pd-card { text-align: center; width: min(420px, 100%); }
+    #qr-img { width: 260px; height: 260px; image-rendering: pixelated; margin: 8px auto; display: block; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; }
+    #qr-link { font: 12px ui-monospace, Consolas, monospace; word-break: break-all; background: #f1f5f9; border-radius: 8px; padding: 6px 8px; margin: 6px 0; }
+    #qr-dialog .seg2 { justify-content: center; margin: 4px auto 8px; width: fit-content; }
+    #qr-permit-row { display: flex; gap: 6px; margin: 6px 0; } #qr-permit-row input { flex: 1; min-width: 0; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; }
+    #qr-warn { background: #fef3c7; color: #78350f; border-radius: 8px; padding: 6px 8px; font-size: 12.5px; margin: 6px 0; text-align: left; }
+    #qr-dialog .pd-actions { justify-content: center; flex-wrap: wrap; }`;
+  document.head.appendChild(st);
+  const d = document.createElement('div'); d.id = 'qr-dialog'; d.setAttribute('role', 'dialog');
+  d.innerHTML = `<div class="pd-card">
+    <h3>📱 QR code — accès direct</h3>
+    <div class="seg2" id="qr-kind"><button type="button" data-k="site" class="on">La plateforme</button><button type="button" data-k="permit">Un permis</button></div>
+    <div id="qr-permit-box" style="display:none">
+      <div id="qr-permit-row"><input id="qr-num" list="qr-nums" placeholder="N° du permis (ex. 245/PC/CUY/Y4/2026)" autocomplete="off"><datalist id="qr-nums"></datalist></div>
+      <label class="pd-chk" style="justify-content:center"><input type="checkbox" id="qr-3d"> Ouvrir directement en 3D</label>
+    </div>
+    <div id="qr-warn" style="display:none"></div>
+    <img id="qr-img" alt="QR code">
+    <div id="qr-link"></div>
+    <p class="muted" id="qr-help">Scannez avec l'appareil photo d'un téléphone : la page s'ouvre directement.</p>
+    <div class="pd-actions">
+      <button type="button" id="qr-copy">📋 Copier le lien</button>
+      <button type="button" id="qr-dl">⬇ Télécharger</button>
+      <button type="button" id="qr-print">🖨️ Imprimer</button>
+      <button type="button" id="qr-close">Fermer</button>
+    </div></div>`;
+  document.body.appendChild(d);
+  d.addEventListener('click', (e) => { if (e.target === d) d.classList.remove('open'); });
+  $('qr-close').onclick = () => d.classList.remove('open');
+  d.querySelectorAll('#qr-kind button').forEach(b => b.onclick = () => { QR.kind = b.dataset.k; d.querySelectorAll('#qr-kind button').forEach(x => x.classList.toggle('on', x === b)); qrRender(); });
+  $('qr-num').oninput = () => qrRender(); $('qr-3d').onchange = () => qrRender();
+  $('qr-copy').onclick = async () => { try { await navigator.clipboard.writeText(QR.text); $('qr-copy').textContent = '✅ Copié'; } catch (e) { prompt('Copiez le lien :', QR.text); } setTimeout(() => $('qr-copy').textContent = '📋 Copier le lien', 1500); };
+  $('qr-dl').onclick = async () => {
+    const big = await qrImage(QR.text, 14), a = document.createElement('a');
+    if (big.startsWith('data:')) { a.href = big; a.download = QR.file + '.gif'; } else { a.href = big.replace('360x360', '1000x1000'); a.target = '_blank'; }
+    document.body.appendChild(a); a.click(); a.remove();
+  };
+  $('qr-print').onclick = async () => {
+    const img = await qrImage(QR.text, 12), w = window.open('', '_blank');
+    if (!w) return alert('Autorisez les fenêtres pop-up pour imprimer.');
+    w.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>${esc(QR.title)}</title><style>body{font-family:Arial,sans-serif;text-align:center;padding:30px}img{width:9cm;height:9cm;image-rendering:pixelated}h1{font-size:20px;margin:0 0 4px}p{margin:4px 0;font-size:13px;color:#334155}.u{font-family:monospace;font-size:11px;word-break:break-all}</style></head>
+      <body><h1>${esc(QR.title)}</h1><p>MBANI WebGIS · Hôtel de Ville de Yaoundé</p><img src="${img}" onload="setTimeout(()=>print(),300)"><p>Scannez avec l'appareil photo du téléphone</p><p class="u">${esc(QR.text)}</p></body></html>`);
+    w.document.close();
+  };
+}
+async function qrRender() {
+  const k = QR.kind || 'site';
+  $('qr-permit-box').style.display = k === 'permit' ? '' : 'none';
+  let text = pageLink(), title = 'MBANI WebGIS — Permis de construire de Yaoundé', file = 'QR_MBANI_WebGIS';
+  if (k === 'permit') {
+    const num = $('qr-num').value.trim();
+    if (!num) { $('qr-img').style.opacity = .15; setHTML('qr-link', 'Tapez ou choisissez un N° de permis.'); return; }
+    text = permitLink(num, $('qr-3d').checked); title = `Permis de construire N° ${num}`; file = 'QR_permis_' + num.replace(/[^\w-]+/g, '_');
+  }
+  // a link to "localhost" or to a file only works on this computer, not on a phone
+  const h = location.hostname, local = location.protocol === 'file:' || h === 'localhost' || h === '127.0.0.1';
+  $('qr-warn').style.display = local ? '' : 'none';
+  if (local) setHTML('qr-warn', '⚠️ Cette page est ouverte sur cet ordinateur (localhost / fichier) : un téléphone ne pourra pas ouvrir ce lien. Ouvrez d\'abord la plateforme par son adresse en ligne (https://…), puis refaites le QR code.');
+  Object.assign(QR, { text, title, file });
+  setHTML('qr-link', esc(text));
+  $('qr-img').style.opacity = 1;
+  $('qr-img').src = await qrImage(text);
+}
+function openQR(num) {
+  qrSetup();
+  $('qr-nums').innerHTML = [...new Set(globalPermitData.map(r => r.numero_permis).filter(Boolean))].map(n => `<option value="${esc(n)}">`).join('');
+  QR.kind = num ? 'permit' : (QR.kind || 'site');
+  document.querySelectorAll('#qr-kind button').forEach(x => x.classList.toggle('on', x.dataset.k === QR.kind));
+  if (num) $('qr-num').value = num;
+  $('qr-dialog').classList.add('open');
+  qrRender();
+}
+// button in the ⋮ menu
+(function () {
+  const menu = document.querySelector('.tools-menu');
+  if (!menu || $('fab-qr')) return;
+  const b = document.createElement('button'); b.id = 'fab-qr'; b.type = 'button'; b.innerHTML = '<span>📱</span>QR code (accès direct)';
+  b.addEventListener('click', () => { document.querySelector('.fabs').classList.remove('open'); openQR(); });
+  menu.insertBefore(b, menu.querySelector('[data-print]'));
+})();
+// Details window: QR code of this permit (to print on the site panel or in the file)
+const _showDetailsNoQR = showDetails;
+showDetails = function (index) {
+  _showDetailsNoQR(index);
+  const r = globalPermitData[index], h = $('modal-title');
+  if (!r || !r.numero_permis || !h) return;
+  h.insertAdjacentHTML('beforeend', ` <button type="button" class="btn-details" style="font-size:12px;vertical-align:middle" onclick="openQR(${esc(JSON.stringify(String(r.numero_permis)))})">📱 QR code</button>`);
+};
+
+// Opening from a QR code: ?permis=N° (and &vue=3d) -> no welcome screen, the map goes to the building
+const DEEP = { num: new URLSearchParams(location.search).get('permis'), in3d: /^3d$/i.test(new URLSearchParams(location.search).get('vue') || ''), done: false };
+if (DEEP.num || new URLSearchParams(location.search).has('qr')) {
+  try { applicantChosen = true; setOpenMode('public'); } catch (e) {}
+  showWelcome(false);
+}
+const _loadBuildingPermitNoDeep = loadBuildingPermit;
+loadBuildingPermit = async function () {
+  await _loadBuildingPermitNoDeep();
+  if (!DEEP.num || DEEP.done || !globalPermitData.length) return;
+  DEEP.done = true;
+  const want = normTxt(DEEP.num).replace(/[^a-z0-9]/g, '');
+  const r = globalPermitData.find(x => normTxt(x.numero_permis).replace(/[^a-z0-9]/g, '') === want);
+  if (!r) { setDataStatus(`⚠️ Permis « ${DEEP.num} » introuvable dans la base.`, 'error'); return; }
+  setTimeout(() => {
+    if (DEEP.in3d) { open3D(true).then(() => { const q = $('v3d-q'); if (q) { q.value = r.numero_permis; v3dSearch(r.numero_permis); } }); }
+    else { focusOnPermit(r.__key); setDataStatus(`📍 Permis ${r.numero_permis} — ${holderOf(r)}`, 'ok'); setTimeout(() => setDataStatus(''), 5000); }
+  }, 600);
+};
