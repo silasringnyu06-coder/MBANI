@@ -11,6 +11,30 @@ app.use(compression());
 app.use(cors());
 app.use(express.json({ limit: '6mb' }));   // scanned documents are sent as base64 text
 
+// SPEED: the map layers (zones, quartiers, districts, roads) change rarely but are asked at every move of
+// the map. Their answers are kept in memory 10 minutes: the same view is then served instantly, without
+// asking the database again. (Not used for anything personal: permits, files and documents are never kept.)
+const MICRO = new Map(), MICRO_TTL = 10 * 60e3, MICRO_MAX = 600;
+const MICRO_PATHS = /^\/api\/(zones\/bbox|quartiers\/bbox|arrondissements|yaounde-outline|roads(\/info)?)(\?|$)/;
+app.use((req, res, next) => {
+  if (req.method !== 'GET' || !MICRO_PATHS.test(req.originalUrl) || /refresh=1/.test(req.originalUrl)) return next();
+  const hit = MICRO.get(req.originalUrl);
+  if (hit && hit.t > Date.now()) { res.set('X-Cache', 'hit'); return res.status(200).type('application/json').send(hit.body); }
+  const send = res.json.bind(res);
+  res.json = (obj) => {
+    if (res.statusCode === 200) {
+      try {
+        if (MICRO.size >= MICRO_MAX) MICRO.delete(MICRO.keys().next().value);   // the oldest goes
+        MICRO.set(req.originalUrl, { t: Date.now() + MICRO_TTL, body: JSON.stringify(obj) });
+      } catch (e) { /* too big to keep: ignore */ }
+    }
+    return send(obj);
+  };
+  next();
+});
+// a change of the road tables (refresh) empties the memory of the map layers
+const microClear = () => MICRO.clear();
+
 // =====================================================================
 // 0. ACCESS CONTROL (protection of personal data)
 // - Staff (role "admin" or "agent") sign in with an identifiant + secret code and see every permit.
@@ -44,12 +68,12 @@ function readToken(req) {
 }
 app.use((req, res, next) => { req.user = readToken(req); next(); });
 
-// OPEN READING (as before the security changes): every GET address answers without login, in the browser bar
-// and in the app, on localhost and on Render. Actions that CHANGE data (create, modify, delete, decide, upload)
-// still need the administrator login. To lock the reading again, add OPEN_READ=0 to .env / Render Environment.
-const OPEN_READ = String(process.env.OPEN_READ ?? '1') !== '0';
+// READING IS LOCKED BY DEFAULT (personal data: names, NUI, CNI, phones). Without login, the public sees the map and
+// the list of permits WITHOUT personal data; staff sign in to see everything. For tests on your own computer only,
+// OPEN_READ=1 in .env opens every GET address without login. Never set OPEN_READ=1 on Render.
+const OPEN_READ = String(process.env.OPEN_READ ?? '0') === '1';
 const openRead = (req) => OPEN_READ && (req.method === 'GET' || req.method === 'HEAD');
-if (OPEN_READ) console.log('ℹ️  OPEN_READ: all GET addresses answer without login (set OPEN_READ=0 to lock them).');
+if (OPEN_READ) console.log('⚠️  OPEN_READ=1: all GET addresses answer without login (tests only, never on Render).');
 
 const STAFF = ['admin', 'agent'];
 const isStaff = (req) => openRead(req) || !!(req.user && STAFF.includes(req.user.role));
@@ -107,7 +131,7 @@ async function logEvent(req, action, permisId = null, details = null) {
 // Write in BOTH databases (Supabase and local); fails only when both fail
 async function writeBoth(sql, params = []) {
   const out = { cloud: null, local: null };
-  try { out.cloud = await db.cloudQuery(sql, params); } catch (e) { out.cloudError = e.message; }
+  try { out.cloud = await cloudQ(sql, params); } catch (e) { out.cloudError = e.message; }
   try { out.local = await db.localQuery(sql, params); } catch (e) { out.localError = e.message; }
   if (!out.cloud && !out.local) throw new Error(out.cloudError || out.localError);
   return out;
@@ -243,14 +267,53 @@ const getBuildingPermitQuery = (ownerCol = true) => `
 // On your laptop the local PostgreSQL answers; on Render (no local DB)
 // the query automatically goes to Supabase.
 // =====================================================================
+// A readable reason for a database error. Some connection errors have an EMPTY message
+// (Node groups the IPv4 and IPv6 attempts in an AggregateError): the code and address are shown instead.
+function errText(e) {
+  if (!e) return 'erreur inconnue';
+  if (e.message) return e.message.split('\n')[0];
+  if (Array.isArray(e.errors) && e.errors.length) return e.errors.map(x => [x.code, x.address && `${x.address}:${x.port}`].filter(Boolean).join(' ') || x.message).join(' ; ');
+  return e.code || String(e) || 'erreur sans message';
+}
+// The same error repeated by every map move is written only once a minute
+const LOGGED = new Map();
+function logOnce(key, ...msg) {
+  const t = LOGGED.get(key) || 0;
+  if (Date.now() - t < 60e3) return;
+  LOGGED.set(key, Date.now());
+  console.error(...msg);
+}
+// Supabase closes idle connections ("Connection terminated unexpectedly"): the query is tried again once
+// on a fresh connection before giving up
+const DROP = /terminated|ECONNRESET|EPIPE|Connection ended|timeout exceeded when trying to connect|server closed the connection/i;
+async function cloudQ(sql, params = []) {
+  try { return await db.cloudQuery(sql, params); }
+  catch (e) { if (!DROP.test(errText(e))) throw e; await new Promise(r => setTimeout(r, 300)); return db.cloudQuery(sql, params); }
+}
+// SPEED: when the local database does not have a table (or is off), every map request used to fail on
+// it first and only then ask Supabase: twice the waiting. Such a query now goes straight to Supabase
+// for 10 minutes (and for 2 minutes for every query when the local server does not answer at all).
+const LOCAL_SKIP = new Map();
+let LOCAL_DOWN_UNTIL = 0;
+const sqlKey = (q) => String(q).replace(/\s+/g, ' ').slice(0, 160);
 async function queryWithLocalFirst(queryText, params = []) {
+  const k = sqlKey(queryText);
+  if (Date.now() < LOCAL_DOWN_UNTIL || (LOCAL_SKIP.get(k) || 0) > Date.now()) {
+    try { return await cloudQ(queryText, params); }
+    catch (cloudErr) { logOnce('c' + errText(cloudErr), 'Supabase :', errText(cloudErr)); throw cloudErr; }
+  }
   try {
     return await db.localQuery(queryText, params);
   } catch (localErr) {
+    const le = errText(localErr) + ' ' + (localErr.code || '');
+    if (/does not exist|n'existe pas|42P01|42703|42883/.test(le)) LOCAL_SKIP.set(k, Date.now() + 10 * 60e3);
+    else if (/ECONNREFUSED|ENOTFOUND|ETIMEDOUT|terminated/.test(le)) LOCAL_DOWN_UNTIL = Date.now() + 2 * 60e3;
     try {
-      return await db.cloudQuery(queryText, params);
+      return await cloudQ(queryText, params);
     } catch (cloudErr) {
-      console.error('Local error:', localErr.message, '| Cloud error:', cloudErr.message);
+      const l = errText(localErr), c = errText(cloudErr);
+      logOnce(l + c, 'Base locale :', l, '| Supabase :', c);
+      if (!cloudErr.message) cloudErr.message = c;
       throw cloudErr;
     }
   }
@@ -269,8 +332,8 @@ app.get('/api/building-permit', async (req, res) => {
     result.rows.forEach(r => { r.code_personnel = personalCode(r.proprietaire_id); });   // shown to staff only, to give to the owner
     res.status(200).json(result.rows);
   } catch (err) {
-    console.error('Building Permit Query Error:', err.message);
-    res.status(500).json({ error: 'Server error fetching building permit data', details: err.message });
+    logOnce('Building Permit Query Error:' + errText(err), 'Building Permit Query Error:', errText(err));
+    res.status(500).json({ error: 'Server error fetching building permit data', details: errText(err) });
   }
 });
 
@@ -284,7 +347,7 @@ const PERSONAL = ['proprietaire_nui', 'proprietaire_telephone', 'proprietaire_em
   'sexe', 'cni', 'co_owners', 'titre_foncier', 'num_tit_foncier_mère', 'num_tit_foncier_mere', 'title_rec_no', 'prop_cert_no',
   'prop_cert_date', 'qualite_demandeur', 'code_personnel'];
 // Version check: open /api/version in the browser to see which server.js is running
-app.get('/api/version', (req, res) => res.json({ version: 40, app: 'MBANI WebGIS', admin_configured: !!(process.env.ADMIN_USER && process.env.ADMIN_CODE), token_secret: !!process.env.TOKEN_SECRET }));
+app.get('/api/version', (req, res) => res.json({ version: 56, app: 'MBANI WebGIS', admin_configured: !!(process.env.ADMIN_USER && process.env.ADMIN_CODE), token_secret: !!process.env.TOKEN_SECRET }));
 
 app.get('/api/public/permits', (req, res) => sendPublicPermits(res));
 async function sendPublicPermits(res) {
@@ -298,17 +361,17 @@ async function sendPublicPermits(res) {
     });
     res.set('Cache-Control', 'no-store');
     res.json(rows);
-  } catch (err) { res.status(500).json({ error: 'Server error fetching building permits', details: err.message }); }
+  } catch (err) { res.status(500).json({ error: 'Server error fetching building permits', details: errText(err) }); }
 }
 
 // Explicit cloud / local endpoints (handy to compare both databases in Chrome)
 app.get('/api/cloud-building-permit', adminOrLocal, async (req, res) => {
   try {
-    const result = await db.cloudQuery(getBuildingPermitQuery());
+    const result = await cloudQ(getBuildingPermitQuery());
     res.status(200).json(result.rows);
   } catch (err) {
-    console.error('Cloud Database Query Error:', err.message);
-    res.status(500).json({ error: 'Server error fetching cloud building permit', details: err.message });
+    logOnce('Cloud Database Query Error:' + errText(err), 'Cloud Database Query Error:', errText(err));
+    res.status(500).json({ error: 'Server error fetching cloud building permit', details: errText(err) });
   }
 });
 
@@ -317,8 +380,8 @@ app.get('/api/local-building-permit', adminOrLocal, async (req, res) => {
     const result = await db.localQuery(getBuildingPermitQuery());
     res.status(200).json(result.rows);
   } catch (err) {
-    console.error('Local Database Query Error:', err.message);
-    res.status(500).json({ error: 'Server error fetching local building permit', details: err.message });
+    logOnce('Local Database Query Error:' + errText(err), 'Local Database Query Error:', errText(err));
+    res.status(500).json({ error: 'Server error fetching local building permit', details: errText(err) });
   }
 });
 
@@ -372,8 +435,8 @@ app.get('/api/zones/bbox', async (req, res) => {
 
     res.json({ type: 'FeatureCollection', features });
   } catch (err) {
-    console.error('Zoning BBox Query Error:', err.message);
-    res.status(500).json({ error: 'Failed to fetch unified zoning data', details: err.message });
+    logOnce('Zoning BBox Query Error:' + errText(err), 'Zoning BBox Query Error:', errText(err));
+    res.status(500).json({ error: 'Failed to fetch unified zoning data', details: errText(err) });
   }
 });
 
@@ -405,8 +468,8 @@ app.get('/api/quartiers/bbox', async (req, res) => {
 
     res.json({ type: 'FeatureCollection', features });
   } catch (err) {
-    console.error('Quartiers BBox Query Error:', err.message);
-    res.status(500).json({ error: 'Failed to fetch quartiers data', details: err.message });
+    logOnce('Quartiers BBox Query Error:' + errText(err), 'Quartiers BBox Query Error:', errText(err));
+    res.status(500).json({ error: 'Failed to fetch quartiers data', details: errText(err) });
   }
 });
 
@@ -444,8 +507,8 @@ app.get('/api/arrondissements', async (req, res) => {
     res.set('Cache-Control', 'public, max-age=3600'); // the district limits rarely change
     res.json({ type: 'FeatureCollection', features });
   } catch (err) {
-    console.error('Arrondissements Query Error:', err.message);
-    res.status(500).json({ error: 'Failed to fetch arrondissements data', details: err.message });
+    logOnce('Arrondissements Query Error:' + errText(err), 'Arrondissements Query Error:', errText(err));
+    res.status(500).json({ error: 'Failed to fetch arrondissements data', details: errText(err) });
   }
 });
 
@@ -469,8 +532,8 @@ app.get('/api/yaounde-outline', async (req, res) => {
       features: geometry ? [{ type: 'Feature', properties: { nom: 'Yaoundé' }, geometry: typeof geometry === 'string' ? JSON.parse(geometry) : geometry }] : []
     });
   } catch (err) {
-    console.error('Yaounde Outline Query Error:', err.message);
-    res.status(500).json({ error: 'Failed to fetch the outline of Yaoundé', details: err.message });
+    logOnce('Yaounde Outline Query Error:' + errText(err), 'Yaounde Outline Query Error:', errText(err));
+    res.status(500).json({ error: 'Failed to fetch the outline of Yaoundé', details: errText(err) });
   }
 });
 
@@ -497,11 +560,11 @@ app.get('/api/stats/permits-by-district-year', async (req, res) => {
 
     const year = parseInt(req.query.year, 10);
     // Both tables must be in the same database: the cloud one holds "Yaounde"
-    const result = await db.cloudQuery(query, [Number.isInteger(year) ? year : null]);
+    const result = await cloudQ(query, [Number.isInteger(year) ? year : null]);
     res.json(result.rows);
   } catch (err) {
-    console.error('Permit Statistics Error:', err.message);
-    res.status(500).json({ error: 'Failed to compute permit statistics', details: err.message });
+    logOnce('Permit Statistics Error:' + errText(err), 'Permit Statistics Error:', errText(err));
+    res.status(500).json({ error: 'Failed to compute permit statistics', details: errText(err) });
   }
 });
 
@@ -553,8 +616,8 @@ app.get('/api/parcelles/bbox', async (req, res) => {   // open: shapes for the m
 
     res.json({ type: 'FeatureCollection', features });
   } catch (err) {
-    console.error('Parcelles BBox Query Error:', err.message);
-    res.status(500).json({ error: 'Failed to fetch parcelles data', details: err.message });
+    logOnce('Parcelles BBox Query Error:' + errText(err), 'Parcelles BBox Query Error:', errText(err));
+    res.status(500).json({ error: 'Failed to fetch parcelles data', details: errText(err) });
   }
 });
 
@@ -651,8 +714,8 @@ app.get('/api/parcelle/spatial-info/:id', async (req, res) => {
       status_color: statusColor
     });
   } catch (err) {
-    console.error('Spatial Info Error:', err.message);
-    res.status(500).json({ error: 'Failed to evaluate spatial overlap', details: err.message });
+    logOnce('Spatial Info Error:' + errText(err), 'Spatial Info Error:', errText(err));
+    res.status(500).json({ error: 'Failed to evaluate spatial overlap', details: errText(err) });
   }
 });
 
@@ -676,7 +739,7 @@ app.post('/api/sync-building-permit', requireAdmin, async (req, res) => {
 
     try {
       if (saved) {
-        await db.cloudQuery(
+        await cloudQ(
           `INSERT INTO permis_construire (permis_id, numero_permis, proprietaire_id, personne_id, parcelle_id, usage_bati, status, arrondissement)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
            ON CONFLICT (permis_id) DO UPDATE SET
@@ -686,10 +749,10 @@ app.post('/api/sync-building-permit', requireAdmin, async (req, res) => {
           [saved.permis_id, numero_permis, proprietaire_id, personne_id, parcelle_id, usage_bati, status, arrondissement]
         );
       } else {
-        saved = (await db.cloudQuery(queryText, values)).rows[0];
+        saved = (await cloudQ(queryText, values)).rows[0];
       }
       cloudOk = true;
-    } catch (e) { console.error('Cloud insert failed:', e.message); }
+    } catch (e) { logOnce('Cloud insert failed:' + errText(e), 'Cloud insert failed:', errText(e)); }
 
     if (!localOk && !cloudOk) throw new Error('Could not save in the local or the cloud database');
 
@@ -701,16 +764,16 @@ app.post('/api/sync-building-permit', requireAdmin, async (req, res) => {
     });
   } catch (err) {
     console.error('Database Insertion Error:', err);
-    res.status(500).json({ error: 'Failed to insert record', details: err.message });
+    res.status(500).json({ error: 'Failed to insert record', details: errText(err) });
   }
 });
 
 // Auto-Create Tables in Supabase Cloud from Backend
 app.get('/api/setup-cloud-tables', adminOrLocal, async (req, res) => {
   try {
-    await db.cloudQuery(`CREATE EXTENSION IF NOT EXISTS postgis;`);
+    await cloudQ(`CREATE EXTENSION IF NOT EXISTS postgis;`);
 
-    await db.cloudQuery(`
+    await cloudQ(`
       CREATE TABLE IF NOT EXISTS proprietaire (
           proprietaire_id SERIAL PRIMARY KEY,
           nom_complet VARCHAR(150) NOT NULL,
@@ -724,7 +787,7 @@ app.get('/api/setup-cloud-tables', adminOrLocal, async (req, res) => {
       );
     `);
 
-    await db.cloudQuery(`
+    await cloudQ(`
       CREATE TABLE IF NOT EXISTS personne (
           personne_id SERIAL PRIMARY KEY,
           nom_complet VARCHAR(150),
@@ -737,7 +800,7 @@ app.get('/api/setup-cloud-tables', adminOrLocal, async (req, res) => {
       );
     `);
 
-    await db.cloudQuery(`
+    await cloudQ(`
       CREATE TABLE IF NOT EXISTS parcelle (
           parcelle_id SERIAL PRIMARY KEY,
           proprietaire_id INTEGER REFERENCES proprietaire(proprietaire_id) ON DELETE SET NULL,
@@ -759,7 +822,7 @@ app.get('/api/setup-cloud-tables', adminOrLocal, async (req, res) => {
       );
     `);
 
-    await db.cloudQuery(`
+    await cloudQ(`
       CREATE TABLE IF NOT EXISTS certificat_urbanisme (
           cu_id SERIAL PRIMARY KEY,
           personne_id INTEGER REFERENCES personne(personne_id) ON DELETE CASCADE,
@@ -783,7 +846,7 @@ app.get('/api/setup-cloud-tables', adminOrLocal, async (req, res) => {
       );
     `);
 
-    await db.cloudQuery(`
+    await cloudQ(`
       CREATE TABLE IF NOT EXISTS permis_construire (
           permis_id SERIAL PRIMARY KEY,
           proprietaire_id INTEGER REFERENCES proprietaire(proprietaire_id) ON DELETE SET NULL,
@@ -814,7 +877,7 @@ app.get('/api/setup-cloud-tables', adminOrLocal, async (req, res) => {
           input_database_date DATE DEFAULT CURRENT_DATE,
           issue_date DATE,
           expiry_date DATE,
-          geom GEOMETRY(Polygon, 32632),
+          geom GEOMETRY(MultiPolygon, 32632),
           superficie_calculee NUMERIC GENERATED ALWAYS AS (ST_Area(geom)) STORED
       );
     `);
@@ -822,14 +885,14 @@ app.get('/api/setup-cloud-tables', adminOrLocal, async (req, res) => {
     res.status(200).json({ message: 'All Supabase tables and PostGIS schemas created successfully by the backend!' });
   } catch (err) {
     console.error('Table setup error:', err);
-    res.status(500).json({ error: 'Failed to create tables', details: err.message });
+    res.status(500).json({ error: 'Failed to create tables', details: errText(err) });
   }
 });
 
 // Helpers for the migration route: one upsert on the cloud that records any row error
 // Runs one INSERT ... ON CONFLICT DO UPDATE on the cloud and records any row error
 async function cloudUpsert(stats, id, sql, params) {
-  try { await db.cloudQuery(sql, params); stats.ok++; }
+  try { await cloudQ(sql, params); stats.ok++; }
   catch (e) { stats.errors.push({ id, error: e.message }); }
 }
 const newStats = () => ({ ok: 0, errors: [] });
@@ -931,7 +994,7 @@ app.get('/api/migrate-data', adminOrLocal, async (req, res) => {
 
     // Keep the cloud auto-number counters in step with the copied IDs
     for (const [t, pk] of [['proprietaire', 'proprietaire_id'], ['personne', 'personne_id'], ['parcelle', 'parcelle_id'], ['certificat_urbanisme', 'cu_id'], ['permis_construire', 'permis_id']]) {
-      await db.cloudQuery(`SELECT setval(pg_get_serial_sequence('${t}', '${pk}'), COALESCE(MAX(${pk}), 1)) FROM ${t};`).catch(() => {});
+      await cloudQ(`SELECT setval(pg_get_serial_sequence('${t}', '${pk}'), COALESCE(MAX(${pk}), 1)) FROM ${t};`).catch(() => {});
     }
 
     const failed = sProp.errors.length + sPerson.errors.length + sParcel.errors.length + sCU.errors.length + sPermit.errors.length;
@@ -941,7 +1004,7 @@ app.get('/api/migrate-data', adminOrLocal, async (req, res) => {
     });
   } catch (err) {
     console.error('Migration error:', err);
-    res.status(500).json({ error: 'Migration failed', details: err.message });
+    res.status(500).json({ error: 'Migration failed', details: errText(err) });
   }
 });
 
@@ -955,7 +1018,7 @@ app.get('/api/sync-status', adminOrLocal, async (req, res) => {
       const sql = hasGeom
         ? `SELECT ${pk} AS id, md5(COALESCE(ST_AsEWKT(geom), '')) AS h FROM ${table};`
         : `SELECT ${pk} AS id, '' AS h FROM ${table};`;
-      const [l, c] = await Promise.all([db.localQuery(sql), db.cloudQuery(sql)]);
+      const [l, c] = await Promise.all([db.localQuery(sql), cloudQ(sql)]);
       const lm = new Map(l.rows.map(r => [String(r.id), r.h]));
       const cm = new Map(c.rows.map(r => [String(r.id), r.h]));
       status[table] = {
@@ -970,7 +1033,7 @@ app.get('/api/sync-status', adminOrLocal, async (req, res) => {
     res.json({ in_sync: inSync, status });
   } catch (err) {
     console.error('Sync status error:', err);
-    res.status(500).json({ error: 'Could not compare databases', details: err.message });
+    res.status(500).json({ error: 'Could not compare databases', details: errText(err) });
   }
 });
 
@@ -1031,6 +1094,12 @@ const SCHEMA_SQL = [
   `ALTER TABLE instruction.dossier ADD COLUMN IF NOT EXISTS geom_parcelle geometry(Geometry, 4326)`,
   `ALTER TABLE instruction.dossier ADD COLUMN IF NOT EXISTS zone_code VARCHAR(30)`,
   `ALTER TABLE instruction.dossier ADD COLUMN IF NOT EXISTS zone_vocation VARCHAR(150)`,
+  // the building(s) planned on the plot: footprint from the corner coordinates of the building, separate from the plot
+  `ALTER TABLE instruction.dossier ADD COLUMN IF NOT EXISTS geom_batiment geometry(Geometry, 4326)`,
+  // height of the building asked (m), for the 3D view and the check against the H max of the zone
+  `ALTER TABLE instruction.dossier ADD COLUMN IF NOT EXISTS hauteur_m NUMERIC(6,2)`,
+  // a file saved in the LOCAL database while Supabase could not be reached: number it got in Supabase once sent
+  `ALTER TABLE instruction.dossier ADD COLUMN IF NOT EXISTS cloud_id INTEGER`,
   // scanned documents can belong to a file (before the permit exists) and follow it to the permit
   `ALTER TABLE document_scan ALTER COLUMN permis_id DROP NOT NULL`,
   `ALTER TABLE document_scan ADD COLUMN IF NOT EXISTS dossier_id INTEGER`,
@@ -1060,10 +1129,50 @@ const SCHEMA_SQL = [
      annee INTEGER,
      source VARCHAR(60)
    )`,
-  `CREATE INDEX IF NOT EXISTS batiment_satellite_geom_idx ON batiment_satellite USING GIST (geom)`
+  `CREATE INDEX IF NOT EXISTS batiment_satellite_geom_idx ON batiment_satellite USING GIST (geom)`,
+  // ONE permit = ONE parcel with ONE OR SEVERAL buildings: the footprint column becomes MultiPolygon.
+  // Runs once (nothing happens when the column is already MultiPolygon). superficie_calculee is computed
+  // from geom, so it is removed and created again around the change. All in one block: all or nothing.
+  `DO $mb$
+   DECLARE s integer; gen boolean; v record; t regclass;
+     defs text[] := '{}'; drops text[] := '{}'; k integer;
+   BEGIN
+     SELECT srid INTO s FROM geometry_columns
+      WHERE f_table_schema = current_schema() AND f_table_name = 'permis_construire' AND f_geometry_column = 'geom' AND upper(type) = 'POLYGON';
+     IF s IS NULL THEN RETURN; END IF;
+     t := to_regclass(quote_ident(current_schema()) || '.permis_construire');
+     -- 1. the views that read permis_construire (and the views built on them): their exact text is kept
+     FOR v IN
+       WITH RECURSIVE deps AS (
+         SELECT c.oid, 1 AS lvl FROM pg_depend d JOIN pg_rewrite r ON r.oid = d.objid JOIN pg_class c ON c.oid = r.ev_class
+          WHERE d.refobjid = t AND c.oid <> t
+         UNION
+         SELECT c.oid, deps.lvl + 1 FROM deps JOIN pg_depend d ON d.refobjid = deps.oid JOIN pg_rewrite r ON r.oid = d.objid
+           JOIN pg_class c ON c.oid = r.ev_class WHERE c.oid <> deps.oid AND deps.lvl < 20
+       )
+       SELECT c.oid, n.nspname, c.relname, c.relkind, c.reloptions, max(deps.lvl) AS lvl
+         FROM deps JOIN pg_class c ON c.oid = deps.oid JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.relkind IN ('v', 'm')
+        GROUP BY 1, 2, 3, 4, 5 ORDER BY max(deps.lvl)
+     LOOP
+       defs := defs || format('CREATE %sVIEW %I.%I%s AS %s', CASE WHEN v.relkind = 'm' THEN 'MATERIALIZED ' ELSE '' END, v.nspname, v.relname,
+                 CASE WHEN v.reloptions IS NOT NULL THEN ' WITH (' || array_to_string(v.reloptions, ', ') || ')' ELSE '' END,
+                 regexp_replace(pg_get_viewdef(v.oid), ';\\s*$', ''));
+       drops := format('DROP %sVIEW IF EXISTS %I.%I', CASE WHEN v.relkind = 'm' THEN 'MATERIALIZED ' ELSE '' END, v.nspname, v.relname) || drops;
+     END LOOP;
+     -- 2. remove them (the deepest first), change the column, put everything back
+     FOR k IN 1 .. coalesce(array_length(drops, 1), 0) LOOP EXECUTE drops[k]; END LOOP;
+     SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'permis_construire'
+                     AND column_name = 'superficie_calculee' AND is_generated = 'ALWAYS') INTO gen;
+     IF gen THEN ALTER TABLE permis_construire DROP COLUMN superficie_calculee; END IF;
+     EXECUTE format('ALTER TABLE permis_construire ALTER COLUMN geom TYPE geometry(MultiPolygon, %s) USING ST_Multi(geom)', s);
+     IF gen THEN ALTER TABLE permis_construire ADD COLUMN superficie_calculee NUMERIC GENERATED ALWAYS AS (ST_Area(geom)) STORED; END IF;
+     FOR k IN 1 .. coalesce(array_length(defs, 1), 0) LOOP EXECUTE defs[k]; END LOOP;
+     RAISE NOTICE 'permis_construire.geom is now MultiPolygon (% view(s) recreated)', coalesce(array_length(defs, 1), 0);
+   END $mb$`
 ];
 async function ensureSchema() {
-  for (const [name, run] of [['local', db.localQuery], ['cloud', db.cloudQuery]]) {
+  for (const [name, run] of [['local', db.localQuery], ['cloud', cloudQ]]) {
     for (const sql of SCHEMA_SQL) {
       try { await run(sql); } catch (e) { console.warn(`Schema (${name}):`, e.message.split('\n')[0]); }
     }
@@ -1072,10 +1181,10 @@ async function ensureSchema() {
 
 // Documents: Supabase first, local database as fallback
 async function docQuery(sql, params = []) {
-  try { return { r: await db.cloudQuery(sql, params), where: 'cloud' }; }
+  try { return { r: await cloudQ(sql, params), where: 'cloud' }; }
   catch (cloudErr) {
     try { return { r: await db.localQuery(sql, params), where: 'local' }; }
-    catch (localErr) { console.error('Cloud error:', cloudErr.message, '| Local error:', localErr.message); throw localErr; }
+    catch (localErr) { logOnce('doc' + errText(cloudErr) + errText(localErr), 'Supabase :', errText(cloudErr), '| Base locale :', errText(localErr)); throw localErr; }
   }
 }
 app.get('/api/documents/config', (req, res) => {
@@ -1111,7 +1220,7 @@ app.get('/api/permits/:id/documents', async (req, res) => {
       `SELECT doc_id, permis_id, type_document, nom_fichier, mime_type, taille_octets, commentaire, auteur, date_scan
          FROM document_scan WHERE permis_id = $1 ORDER BY date_scan DESC`, [id]);
     res.json({ where, documents: r.rows });
-  } catch (e) { res.status(500).json({ error: 'Could not read the archive', details: e.message }); }
+  } catch (e) { res.status(500).json({ error: 'Could not read the archive', details: errText(e) }); }
 });
 
 // One file, shown in the browser (PDF viewer or image); ?download=1 to save it
@@ -1127,7 +1236,7 @@ app.get('/api/documents/:docId', async (req, res) => {
     res.set('Content-Disposition', `${req.query.download ? 'attachment' : 'inline'}; filename*=UTF-8''${name}`);
     res.set('Cache-Control', 'private, max-age=3600');
     res.send(d.contenu);
-  } catch (e) { res.status(500).json({ error: 'Could not read the document', details: e.message }); }
+  } catch (e) { res.status(500).json({ error: 'Could not read the document', details: errText(e) }); }
 });
 
 // Add a scanned document: { type_document, nom_fichier, mime_type, data_base64, commentaire, auteur }
@@ -1151,7 +1260,7 @@ async function saveDocument(req, res, col) {
       [id, type, name, mime_type, buf.length, buf, commentaire ? String(commentaire).slice(0, 300) : null, String(auteur || req.user.name || '').slice(0, 100) || null]);
     logEvent(req, 'document ajouté', col === 'permis_id' ? id : null, `${col === 'dossier_id' ? 'dossier ' + id + ' · ' : ''}${type} · ${name}`);
     res.status(201).json({ where, document: r.rows[0] });
-  } catch (e) { res.status(500).json({ error: 'Could not save the document', details: e.message }); }
+  } catch (e) { res.status(500).json({ error: 'Could not save the document', details: errText(e) }); }
 }
 app.get('/api/dossiers/:id/documents', async (req, res) => {
   const id = parseInt(req.params.id, 10);
@@ -1162,7 +1271,7 @@ app.get('/api/dossiers/:id/documents', async (req, res) => {
       `SELECT doc_id, permis_id, dossier_id, type_document, nom_fichier, mime_type, taille_octets, commentaire, auteur, date_scan
          FROM document_scan WHERE dossier_id = $1 ORDER BY date_scan DESC`, [id]);
     res.json({ where, documents: r.rows });
-  } catch (e) { res.status(500).json({ error: 'Could not read the archive', details: e.message }); }
+  } catch (e) { res.status(500).json({ error: 'Could not read the archive', details: errText(e) }); }
 });
 
 // Delete a document (administrators only)
@@ -1173,7 +1282,7 @@ app.delete('/api/documents/:docId', requireAdmin, async (req, res) => {
     if (!r.rows.length) return res.status(404).json({ error: 'Document not found' });
     logEvent(req, 'document supprimé', r.rows[0].permis_id, r.rows[0].nom_fichier);
     res.json({ deleted: id });
-  } catch (e) { res.status(500).json({ error: 'Could not delete the document', details: e.message }); }
+  } catch (e) { res.status(500).json({ error: 'Could not delete the document', details: errText(e) }); }
 });
 
 // =====================================================================
@@ -1249,7 +1358,7 @@ app.post('/api/auth/citoyen', async (req, res) => {
     req.user = user;
     logEvent(req, 'consultation citoyen', user.permits[0] || null, `${user.permits.length} dossier(s)`);
     res.json({ token: signToken(user, 2), role: 'citoyen', name: user.name });
-  } catch (e) { res.status(500).json({ error: 'Recherche impossible', details: e.message }); }
+  } catch (e) { res.status(500).json({ error: 'Recherche impossible', details: errText(e) }); }
 });
 
 // The citizen's own permits (same columns as the staff register, but only his rows)
@@ -1260,7 +1369,7 @@ app.get('/api/citoyen/permits', requireRole('citoyen'), async (req, res) => {
     const result = await queryWithLocalFirst(wrap(getBuildingPermitQuery(true)), [ids])
       .catch(() => queryWithLocalFirst(wrap(getBuildingPermitQuery(false)), [ids]));
     res.json(result.rows);
-  } catch (e) { res.status(500).json({ error: 'Lecture du dossier impossible', details: e.message }); }
+  } catch (e) { res.status(500).json({ error: 'Lecture du dossier impossible', details: errText(e) }); }
 });
 
 app.get('/api/auth/moi', (req, res) => res.json(req.user ? { role: req.user.role, name: req.user.name, exp: req.user.exp } : { role: null }));
@@ -1324,16 +1433,18 @@ app.get('/api/admin/journal', requireAdmin, async (req, res) => {
 // =====================================================================
 const DOSSIER_FIELDS = { numero_dossier: 60, date_depot: 'date', proprietaire_nom: 150, telephone: 30, cni: 50, nui: 80, email: 80,
   adresse: 150, arrondissement: 30, quartier: 80, lieu_dit: 100, titre_foncier: 60, superficie_m2: 'num', nature_travaux: 40,
-  usage_bati: 30, nombre_niveaux: 30, cout_estime: 30, architecte: 100, observations: 500, zone_code: 30, zone_vocation: 150 };
+  usage_bati: 30, nombre_niveaux: 30, hauteur_m: 'num', cout_estime: 30, architecte: 100, observations: 500, zone_code: 30, zone_vocation: 150 };
 function cleanDossier(b = {}) {
   const o = {};
   for (const [f, t] of Object.entries(DOSSIER_FIELDS)) {
     if (!(f in b)) continue;
     let v = b[f];
     if (v === '' || v === null || v === undefined) { o[f] = null; continue; }
-    if (t === 'date') v = /^\d{4}-\d{2}-\d{2}$/.test(String(v)) ? String(v) : null;
-    else if (t === 'num') v = Number.isFinite(+v) ? +v : null;
-    else v = String(v).trim().slice(0, t);
+    if (t === 'date') v = /^\d{4}-\d{2}-\d{2}$/.test(String(v).slice(0, 10)) ? String(v).slice(0, 10) : null;
+    else if (t === 'num') {
+      const n = +String(v).replace(',', '.');
+      v = Number.isFinite(n) && n >= 0 && !(f === 'hauteur_m' && n > 300) ? n : null;
+    } else v = String(v).trim().slice(0, t);
     o[f] = v;
   }
   return o;
@@ -1359,10 +1470,10 @@ const okLatLng = (lat, lng) => Number.isFinite(+lat) && Number.isFinite(+lng) &&
 const DOSSIER_SELECT = `
   SELECT x.dossier_id, x.numero_dossier, x.date_depot, x.proprietaire_nom, x.telephone, x.cni, x.nui, x.email, x.adresse,
          x.arrondissement, x.quartier, x.lieu_dit, x.titre_foncier, x.superficie_m2, x.nature_travaux, x.usage_bati,
-         x.nombre_niveaux, x.cout_estime, x.architecte, x.decision, x.date_decision, x.motif_decision, x.permis_id,
+         x.nombre_niveaux, x.hauteur_m, x.cout_estime, x.architecte, x.decision, x.date_decision, x.motif_decision, x.permis_id,
          x.numero_permis, x.observations, x.agent, x.date_creation, x.date_maj,
          ST_Y(x.geom) AS lat, ST_X(x.geom) AS lng,
-         x.zone_code, x.zone_vocation, ST_AsGeoJSON(x.geom_parcelle, 9) AS parcelle_geojson,
+         x.zone_code, x.zone_vocation, ST_AsGeoJSON(x.geom_parcelle, 9) AS parcelle_geojson, ST_AsGeoJSON(x.geom_batiment, 9) AS batiment_geojson,
          (SELECT COUNT(*) FROM document_scan d WHERE d.dossier_id = x.dossier_id)::int AS nb_docs
     FROM instruction.dossier x`;
 const getDossier = async (id) => (await docQuery(`${DOSSIER_SELECT} WHERE x.dossier_id = $1`, [id])).r.rows[0];
@@ -1370,8 +1481,19 @@ const getDossier = async (id) => (await docQuery(`${DOSSIER_SELECT} WHERE x.doss
 app.get('/api/dossiers', requireStaff, async (req, res) => {
   try {
     const { r, where } = await docQuery(`${DOSSIER_SELECT} ORDER BY x.date_depot DESC, x.dossier_id DESC`);
-    res.json({ where, dossiers: r.rows });
-  } catch (e) { res.status(500).json({ error: 'Registre des dossiers indisponible', details: e.message }); }
+    let rows = r.rows;
+    if (where === 'local') rows = rows.map(d => ({ ...d, local: true }));
+    else {
+      // files saved in the local database when Supabase was out of reach, not sent yet: shown too (negative
+      // number = local), read-only, with a button to send them to Supabase
+      try {
+        const known = new Set(rows.map(d => d.numero_dossier + '|' + d.proprietaire_nom));
+        const loc = (await db.localQuery(`${DOSSIER_SELECT} WHERE x.cloud_id IS NULL AND x.decision <> 'Accordé' ORDER BY x.date_depot DESC`)).rows;
+        rows = loc.filter(d => !known.has(d.numero_dossier + '|' + d.proprietaire_nom)).map(d => ({ ...d, dossier_id: -d.dossier_id, local: true })).concat(rows);
+      } catch (e) { /* no local database, or no register in it */ }
+    }
+    res.json({ where, dossiers: rows });
+  } catch (e) { res.status(500).json({ error: 'Registre des dossiers indisponible', details: errText(e) }); }
 });
 app.get('/api/citoyen/dossiers', requireRole('citoyen'), async (req, res) => {
   try {
@@ -1391,18 +1513,64 @@ app.post('/api/dossiers', requireStaff, async (req, res) => {
   const plot = ringGeoJSON(req.body && req.body.parcelle);
   let plotSql = 'NULL';
   if (plot) { vals.push(plot); plotSql = PLOT_SQL(vals.length); if (geomSql === 'NULL') geomSql = `ST_PointOnSurface(${plotSql})`; }
+  const bat = ringGeoJSON(req.body && req.body.batiment);
+  let batSql = 'NULL';
+  if (bat) { vals.push(bat); batSql = PLOT_SQL(vals.length); }
   vals.push(String(req.user.name || '').slice(0, 100));
   try {
-    const { r } = await docQuery(`INSERT INTO instruction.dossier (${cols.concat(['geom', 'geom_parcelle', 'agent']).join(', ')})
-      VALUES (${cols.map((_, i) => '$' + (i + 1)).concat([geomSql, plotSql, '$' + vals.length]).join(', ')}) RETURNING dossier_id`, vals);
-    const id = r.rows[0].dossier_id;
+    const r = await docQuery(`INSERT INTO instruction.dossier (${cols.concat(['geom', 'geom_parcelle', 'geom_batiment', 'agent']).join(', ')})
+      VALUES (${cols.map((_, i) => '$' + (i + 1)).concat([geomSql, plotSql, batSql, '$' + vals.length]).join(', ')}) RETURNING dossier_id`, vals);
+    const id = r.r.rows[0].dossier_id;
     // automatic file number when none was typed, e.g. D2026-00042
     if (!d.numero_dossier) await docQuery(`UPDATE instruction.dossier SET numero_dossier = 'D' || to_char(date_depot, 'YYYY') || '-' || lpad(dossier_id::text, 5, '0') WHERE dossier_id = $1`, [id]);
     logEvent(req, 'dossier déposé', null, `dossier ${id} · ${d.proprietaire_nom}`);
-    res.status(201).json(await getDossier(id));
+    const out = await getDossier(id);
+    // saved in the local database only (Supabase out of reach): the app tells it and offers to send it later
+    res.status(201).json(r.where === 'local' ? { ...out, local: true } : out);
   } catch (e) {
-    res.status(/unique|duplicate/i.test(e.message) ? 409 : 500).json({ error: /unique|duplicate/i.test(e.message) ? 'Ce N° de dossier existe déjà.' : 'Enregistrement impossible', details: e.message });
+    res.status(/unique|duplicate/i.test(e.message) ? 409 : 500).json({ error: /unique|duplicate/i.test(e.message) ? 'Ce N° de dossier existe déjà.' : 'Enregistrement impossible', details: errText(e) });
   }
+});
+
+// Send to Supabase the files saved in the local database (with their scanned documents). Called by the
+// button "☁️ Confirmer et envoyer dans Supabase". The local copy keeps the number it got in Supabase.
+async function syncLocalDossiers(only) {
+  await cloudQ('SELECT 1');                     // Supabase reachable? (else: error shown to the user)
+  const fields = Object.keys(DOSSIER_FIELDS).concat(['decision', 'date_decision', 'motif_decision', 'agent', 'date_creation']);
+  const loc = (await db.localQuery(`SELECT x.*, ST_AsGeoJSON(x.geom) AS g0, ST_AsGeoJSON(x.geom_parcelle) AS g1, ST_AsGeoJSON(x.geom_batiment) AS g2
+      FROM instruction.dossier x WHERE x.cloud_id IS NULL AND x.decision <> 'Accordé' ${only ? 'AND x.dossier_id = $1' : ''} ORDER BY x.dossier_id`, only ? [only] : [])).rows;
+  const done = [];
+  for (const x of loc) {
+    // already in Supabase (same number and same owner)? just link it
+    let cid = x.numero_dossier ? ((await cloudQ(`SELECT dossier_id, proprietaire_nom FROM instruction.dossier WHERE numero_dossier = $1`, [x.numero_dossier])).rows[0] || null) : null;
+    if (cid && cid.proprietaire_nom !== x.proprietaire_nom) cid = 'clash';
+    let id;
+    if (cid && cid !== 'clash') id = cid.dossier_id;
+    else {
+      const cols = fields.filter(f => f in x && x[f] !== null && x[f] !== undefined && !(f === 'numero_dossier' && cid === 'clash'));
+      const vals = cols.map(f => x[f]);
+      const geo = ['g0', 'g1', 'g2'].map(k => { if (!x[k]) return 'NULL'; vals.push(x[k]); return `ST_SetSRID(ST_GeomFromGeoJSON($${vals.length}::text), 4326)`; });
+      id = (await cloudQ(`INSERT INTO instruction.dossier (${cols.concat(['geom', 'geom_parcelle', 'geom_batiment']).join(', ')})
+          VALUES (${cols.map((_, i) => '$' + (i + 1)).concat(geo).join(', ')}) RETURNING dossier_id`, vals)).rows[0].dossier_id;
+      if (!cols.includes('numero_dossier'))
+        await cloudQ(`UPDATE instruction.dossier SET numero_dossier = 'D' || to_char(date_depot, 'YYYY') || '-' || lpad(dossier_id::text, 5, '0') WHERE dossier_id = $1`, [id]);
+      // its scanned documents go with it
+      const docs = (await db.localQuery(`SELECT type_document, nom_fichier, mime_type, taille_octets, contenu, commentaire, auteur, date_scan FROM document_scan WHERE dossier_id = $1`, [x.dossier_id])).rows;
+      for (const d of docs) await cloudQ(`INSERT INTO document_scan (dossier_id, type_document, nom_fichier, mime_type, taille_octets, contenu, commentaire, auteur, date_scan)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, [id, d.type_document, d.nom_fichier, d.mime_type, d.taille_octets, d.contenu, d.commentaire, d.auteur, d.date_scan]);
+    }
+    await db.localQuery(`UPDATE instruction.dossier SET cloud_id = $1 WHERE dossier_id = $2`, [id, x.dossier_id]);
+    done.push({ local: x.dossier_id, cloud: id, numero: x.numero_dossier });
+  }
+  return done;
+}
+app.post('/api/dossiers/sync', requireStaff, async (req, res) => {
+  try {
+    const only = req.body && Number.isInteger(+req.body.id) && +req.body.id ? Math.abs(+req.body.id) : null;
+    const done = await syncLocalDossiers(only);
+    logEvent(req, 'dossiers envoyés dans Supabase', null, done.map(d => d.numero || d.local).join(', '));
+    res.json({ sent: done });
+  } catch (e) { res.status(503).json({ error: 'Supabase injoignable : réessayez quand la connexion revient.', details: errText(e) }); }
 });
 
 // Correct a file (not after authorisation: the permit is then the reference)
@@ -1420,10 +1588,13 @@ app.put('/api/dossiers/:id', requireStaff, async (req, res) => {
     const plot = ringGeoJSON(req.body && req.body.parcelle);
     if (plot) { vals.push(plot); sets.push(`geom_parcelle = ${PLOT_SQL(vals.length)}`); }
     else if (req.body && req.body.parcelle === null) sets.push('geom_parcelle = NULL');
+    const bat = ringGeoJSON(req.body && req.body.batiment);
+    if (bat) { vals.push(bat); sets.push(`geom_batiment = ${PLOT_SQL(vals.length)}`); }
+    else if (req.body && req.body.batiment === null) sets.push('geom_batiment = NULL');
     sets.push('date_maj = now()');
     await docQuery(`UPDATE instruction.dossier SET ${sets.join(', ')} WHERE dossier_id = $1`, vals);
     res.json(await getDossier(id));
-  } catch (e) { res.status(/unique|duplicate/i.test(e.message) ? 409 : 500).json({ error: /unique|duplicate/i.test(e.message) ? 'Ce N° de dossier existe déjà.' : 'Modification impossible', details: e.message }); }
+  } catch (e) { res.status(/unique|duplicate/i.test(e.message) ? 409 : 500).json({ error: /unique|duplicate/i.test(e.message) ? 'Ce N° de dossier existe déjà.' : 'Modification impossible', details: errText(e) }); }
 });
 
 // Decision without a permit: stand-by or refused (administrator)
@@ -1440,7 +1611,7 @@ app.put('/api/dossiers/:id/decision', requireAdmin, async (req, res) => {
       WHERE dossier_id = $1`, [id, decision, motif ? String(motif).slice(0, 500) : null, /^\d{4}-\d{2}-\d{2}$/.test(date_decision || '') ? date_decision : null]);
     logEvent(req, decision === 'Refusé' ? 'dossier refusé' : 'dossier remis en attente', null, `${cur.numero_dossier}${motif ? ' — ' + motif : ''}`);
     res.json(await getDossier(id));
-  } catch (e) { res.status(500).json({ error: 'Enregistrement impossible', details: e.message }); }
+  } catch (e) { res.status(500).json({ error: 'Enregistrement impossible', details: errText(e) }); }
 });
 
 // AUTHORISATION: the file becomes a building permit in the main tables of Supabase
@@ -1451,10 +1622,10 @@ app.post('/api/dossiers/:id/accorder', requireAdmin, async (req, res) => {
   if (!String(numero_permis || '').trim()) return res.status(400).json({ error: 'Le N° du permis de construire est obligatoire.' });
   const num = String(numero_permis).trim().slice(0, 60);
   let d;
-  try { d = await getDossier(id); } catch (e) { return res.status(500).json({ error: 'Registre des dossiers indisponible', details: e.message }); }
+  try { d = await getDossier(id); } catch (e) { return res.status(500).json({ error: 'Registre des dossiers indisponible', details: errText(e) }); }
   if (!d) return res.status(404).json({ error: 'Dossier introuvable' });
   if (d.decision === 'Accordé') return res.status(409).json({ error: 'Ce dossier est déjà accordé (permis ' + (d.numero_permis || '') + ').' });
-  const C = db.cloudQuery;
+  const C = cloudQ;
   try {
     const dup = await C('SELECT permis_id FROM permis_construire WHERE upper(numero_permis) = upper($1) LIMIT 1', [num]);
     if (dup.rows.length) return res.status(409).json({ error: `Le permis N° ${num} existe déjà dans Supabase.` });
@@ -1483,14 +1654,34 @@ app.post('/api/dossiers/:id/accorder', requireAdmin, async (req, res) => {
            typeof d.parcelle_geojson === 'string' ? d.parcelle_geojson : JSON.stringify(d.parcelle_geojson)])).rows[0] || null;
       } catch (e) { console.warn('Accorder: parcel not created from the bornes:', e.message); parcel = null; }
     }
-    // 3. the building permit, linked to its parcel when there is one
-    let permit;
+    // 3. the building permit, linked to its parcel when there is one, with the footprint of the building(s)
+    //    (UTM 32N). If the column only takes ONE polygon, the largest building is kept and a note is returned.
+    let permit, buildingNote = null, bSql = 'NULL';
+    const bText = d.batiment_geojson ? (typeof d.batiment_geojson === 'string' ? d.batiment_geojson : JSON.stringify(d.batiment_geojson)) : null;
+    if (bText) {
+      const base = `ST_CollectionExtract(ST_Transform(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($12::text), 4326)), 32632), 3)`;
+      let gt = 'GEOMETRY';
+      try { gt = String(((await C(`SELECT type FROM geometry_columns WHERE f_table_name = 'permis_construire' AND f_geometry_column = 'geom' LIMIT 1`)).rows[0] || {}).type || 'GEOMETRY').toUpperCase(); } catch (e) {}
+      let parts = 1; try { const g = JSON.parse(bText); parts = g.type === 'MultiPolygon' ? g.coordinates.length : 1; } catch (e) {}
+      if (gt === 'POLYGON') {
+        bSql = `(SELECT g.geom FROM ST_Dump(${base}) g ORDER BY ST_Area(g.geom) DESC LIMIT 1)`;
+        if (parts > 1) buildingNote = `La colonne permis_construire.geom n'accepte encore qu'un polygone (la conversion automatique au démarrage n'a pas pu se faire : voir la console du serveur) : seul le plus grand des ${parts} bâtiments est enregistré. Redémarrez le serveur pour réessayer.`;
+      } else if (gt === 'MULTIPOLYGON') bSql = `ST_Multi(${base})`;
+      else bSql = `(SELECT CASE WHEN ST_NumGeometries(x) = 1 THEN ST_GeometryN(x, 1) ELSE x END FROM (SELECT ${base} AS x) b)`;
+    }
+    const permitSql = (withGeom) => `INSERT INTO permis_construire (proprietaire_id, numero_permis, arrondissement, arrete_number,
+            nature_travaux, usage_bati, nombre_planchers, hauteur_construction, status, input_database_date, issue_date, date_depot, dossier_id, parcelle_id, geom)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, ${Number.isFinite(parseFloat(d.hauteur_m)) ? +parseFloat(d.hauteur_m).toFixed(2) : 'NULL'}, 'Délivré', CURRENT_DATE, $8, $9, $10, $11, ${withGeom ? bSql : 'NULL'}) RETURNING *, ST_AsText(geom) AS bwkt`;
+    const permitVals = [owner.proprietaire_id, num, d.arrondissement, arrete_number ? String(arrete_number).slice(0, 60) : null,
+         d.nature_travaux, d.usage_bati, d.nombre_niveaux, date, d.date_depot, id, parcel ? parcel.parcelle_id : null];
     try {
-      permit = (await C(`INSERT INTO permis_construire (proprietaire_id, numero_permis, arrondissement, arrete_number,
-            nature_travaux, usage_bati, nombre_planchers, status, input_database_date, issue_date, date_depot, dossier_id, parcelle_id)
-          VALUES ($1, $2, $3, $4, $5, $6, $7, 'Délivré', CURRENT_DATE, $8, $9, $10, $11) RETURNING *`,
-        [owner.proprietaire_id, num, d.arrondissement, arrete_number ? String(arrete_number).slice(0, 60) : null,
-         d.nature_travaux, d.usage_bati, d.nombre_niveaux, date, d.date_depot, id, parcel ? parcel.parcelle_id : null])).rows[0];
+      try { permit = (await C(permitSql(!!bText), bText ? [...permitVals, bText] : permitVals)).rows[0]; }
+      catch (e) {
+        if (!bText) throw e;
+        // footprint refused (type of the column…): the permit is still created, without the footprint
+        permit = (await C(permitSql(false), permitVals)).rows[0];
+        buildingNote = 'Emprise du bâtiment non enregistrée (' + e.message.split('\n')[0] + ') : dessinez-la dans QGIS.';
+      }
     } catch (e) {
       if (parcel) await C('DELETE FROM parcelle WHERE parcelle_id = $1', [parcel.parcelle_id]).catch(() => {});   // no orphan parcel
       throw e;
@@ -1509,17 +1700,17 @@ app.post('/api/dossiers/:id/accorder', requireAdmin, async (req, res) => {
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, ST_GeomFromText($9, 32632)) ON CONFLICT (parcelle_id) DO NOTHING`,
         [parcel.parcelle_id, owner.proprietaire_id, parcel.plot_no, parcel.arrondissement, parcel.quartier, parcel.lieu_dit, parcel.cadastral_area, parcel.titre_foncier, parcel.wkt]);
       await db.localQuery(`INSERT INTO permis_construire (permis_id, proprietaire_id, numero_permis, arrondissement, arrete_number,
-          nature_travaux, usage_bati, nombre_planchers, status, input_database_date, issue_date, date_depot, dossier_id, parcelle_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT (permis_id) DO NOTHING`,
+          nature_travaux, usage_bati, nombre_planchers, status, input_database_date, issue_date, date_depot, dossier_id, parcelle_id, geom)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, ST_GeomFromText($15::text, 32632)) ON CONFLICT (permis_id) DO NOTHING`,
         [permit.permis_id, owner.proprietaire_id, num, permit.arrondissement, permit.arrete_number, permit.nature_travaux,
-         permit.usage_bati, permit.nombre_planchers, permit.status, permit.input_database_date, permit.issue_date, permit.date_depot, id, permit.parcelle_id]);
+         permit.usage_bati, permit.nombre_planchers, permit.status, permit.input_database_date, permit.issue_date, permit.date_depot, id, permit.parcelle_id, permit.bwkt || null]);
       local = true;
     } catch (e) { /* no local database (Render) or offline: "Copier la base locale" / migrate keeps them in step later */ }
     logEvent(req, 'dossier accordé → permis', permit.permis_id, `${d.numero_dossier} → permis ${num}${parcel ? ' (parcelle ' + parcel.plot_no + ')' : ''}`);
     res.json({ dossier: await getDossier(id), permis_id: permit.permis_id, proprietaire_id: owner.proprietaire_id, parcelle_id: parcel ? parcel.parcelle_id : null,
-      parcel_created: !!parcel, saved_cloud: true, saved_local: local });
+      parcel_created: !!parcel, building_created: !!permit.bwkt, building_note: buildingNote, saved_cloud: true, saved_local: local });
   } catch (e) {
-    res.status(503).json({ error: 'Supabase injoignable ou refus de la base : le permis n\'a pas été créé. Réessayez quand la connexion revient.', details: e.message });
+    res.status(503).json({ error: 'Supabase injoignable ou refus de la base : le permis n\'a pas été créé. Réessayez quand la connexion revient.', details: errText(e) });
   }
 });
 
@@ -1552,7 +1743,7 @@ app.get('/api/analyse/bati-satellite', async (req, res) => {
      GROUP BY 1, 2, 3`;
   try {
     let r;
-    try { r = await db.cloudQuery(sql, [minConf]); } catch (e) { r = await db.localQuery(sql, [minConf]); }
+    try { r = await cloudQ(sql, [minConf]); } catch (e) { r = await db.localQuery(sql, [minConf]); }
     const data = { available: r.rows.length > 0, confiance: minConf, computed_at: new Date().toISOString(), rows: r.rows };
     if (!data.available) data.message = 'La table batiment_satellite est vide : importez les bâtiments (voir LISEZ-MOI).';
     SAT_CACHE.set(key, { t: Date.now(), data });
@@ -1562,8 +1753,286 @@ app.get('/api/analyse/bati-satellite', async (req, res) => {
   }
 });
 
+// =====================================================================
+// ROADS (primary / secondary / tertiary) imported from QGIS into PostGIS
+// The road tables are found AUTOMATICALLY, in the local database first, then in Supabase:
+//   - three tables whose names contain "primary", "secondary", "tertiary" (e.g. "Primary Road"), or
+//   - one road table with a column whose values contain those words (e.g. type = 'Primary Road').
+// To force the tables, add to .env / Render Environment (optional):
+//   ROADS_PRIMARY=public.primary_road  ROADS_SECONDARY=...  ROADS_TERTIARY=...
+//   or ROADS_TABLE=public.routes  and  ROADS_CLASS_COLUMN=type
+// Open /api/roads/info in the browser to see which tables were found.
+// =====================================================================
+const ROAD_CLASSES = {
+  primary:   { rx: 'primar|princip|trunk|nationa', label: 'Route primaire' },
+  secondary: { rx: 'second', label: 'Route secondaire' },
+  tertiary:  { rx: 'terti', label: 'Route tertiaire' }
+};
+const qi = (s) => '"' + String(s).replace(/"/g, '""') + '"';
+const ROADS = { src: null, t: 0, pending: null };
+
+async function roadTableInfo(run, s, t) {
+  const g = (await run(`SELECT f_geometry_column AS g, srid FROM geometry_columns WHERE f_table_schema = $1 AND f_table_name = $2 LIMIT 1`, [s, t])).rows[0];
+  if (!g) return null;
+  const cols = (await run(`SELECT column_name AS c, data_type AS ty FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2`, [s, t])).rows;
+  const text = cols.filter(c => /char|text/i.test(c.ty)).map(c => c.c);
+  const name = text.find(c => /^(name|nom|nom_voie|name_fr|nom_route|road_name|libelle|ref)$/i.test(c)) || text.find(c => /nom|name/i.test(c)) || null;
+  const info = { schema: s, table: t, geom: g.g, srid: Number(g.srid) || 0, name, text, where: null, use: Number(g.srid) || 0, fix: false, rows: null, centre: null };
+  await checkRoadSRID(run, info);
+  return info;
+}
+// The SRID written in the table is not always the real one (layer saved with a wrong CRS in QGIS,
+// e.g. coordinates in degrees but the table says UTM 33N: the roads then fall in the Gulf of Guinea).
+// A sample of the roads is tried in the usual systems; the one that puts it in Cameroon is used.
+const CMR = { minLng: 8, maxLng: 16.5, minLat: 1.5, maxLat: 13.5 };
+const inCMR = (p) => p && p.lng >= CMR.minLng && p.lng <= CMR.maxLng && p.lat >= CMR.minLat && p.lat <= CMR.maxLat;
+async function checkRoadSRID(run, c) {
+  try {
+    const x = (await run(`SELECT (SELECT COUNT(*)::int FROM ${qi(c.schema)}.${qi(c.table)}) AS n, MIN(ST_SRID(g)) AS rs,
+        ST_X(ST_Centroid(ST_Collect(ST_Centroid(g)))) AS cx, ST_Y(ST_Centroid(ST_Collect(ST_Centroid(g)))) AS cy
+        FROM (SELECT r.${qi(c.geom)} AS g FROM ${qi(c.schema)}.${qi(c.table)} r WHERE r.${qi(c.geom)} IS NOT NULL LIMIT 300) z`)).rows[0];
+    c.rows = x.n;
+    if (!x.n || x.cx === null) { c.note = 'Table vide : aucune route dedans'; return; }
+    // coordinates that look like degrees are degrees, whatever the table says
+    const deg = Math.abs(x.cx) <= 180 && Math.abs(x.cy) <= 90;
+    const cands = [...new Set([...(deg ? [4326] : []), c.srid, Number(x.rs), 32632, 32633, 3857, 32631, 4326, 4230].filter(v => v > 0))];
+    for (const srid of cands) {
+      try {
+        const p = (await run(`SELECT ST_X(q) AS lng, ST_Y(q) AS lat FROM (SELECT ST_Transform(ST_SetSRID(ST_MakePoint($1, $2), ${srid}), 4326) AS q) z`, [x.cx, x.cy])).rows[0];
+        if (inCMR(p)) {
+          c.use = srid; c.fix = srid !== c.srid || Number(x.rs) !== c.srid; c.centre = [+p.lng.toFixed(4), +p.lat.toFixed(4)];
+          if (c.fix) c.note = `SRID corrigé : la table dit ${c.srid}, les coordonnées sont en ${srid}`;
+          return;
+        }
+      } catch (e) { /* this system does not fit */ }
+    }
+    c.centre = [x.cx, x.cy]; c.note = 'Les routes ne tombent pas au Cameroun avec les systèmes connus';
+  } catch (e) { c.note = e.message.split('\n')[0]; }
+}
+const splitName = (v) => { const p = String(v).split('.'); return p.length > 1 ? [p[0], p.slice(1).join('.')] : ['public', p[0]]; };
+
+async function findRoadsIn(run) {
+  const found = {};
+  // 1. forced by the environment
+  for (const k of Object.keys(ROAD_CLASSES)) {
+    const v = process.env['ROADS_' + k.toUpperCase()];
+    if (v) { const i = await roadTableInfo(run, ...splitName(v)); if (i) found[k] = i; }
+  }
+  if (process.env.ROADS_TABLE && process.env.ROADS_CLASS_COLUMN) {
+    const i = await roadTableInfo(run, ...splitName(process.env.ROADS_TABLE));
+    if (i) for (const [k, c] of Object.entries(ROAD_CLASSES)) if (!found[k]) found[k] = { ...i, where: `${qi(process.env.ROADS_CLASS_COLUMN)}::text ~* '${c.rx}'` };
+  }
+  if (Object.keys(found).length === 3) return found;
+  // 2. line tables of the database
+  const lines = (await run(`SELECT f_table_schema AS s, f_table_name AS t FROM geometry_columns
+     WHERE f_table_schema NOT IN ('pg_catalog', 'information_schema', 'topology', 'tiger', 'tiger_data')
+       AND (type ILIKE '%LINE%' OR upper(type) = 'GEOMETRY')`)).rows;
+  // 2a. one table per class ("Primary Road", "secondary_roads"…)
+  for (const [k, c] of Object.entries(ROAD_CLASSES)) {
+    if (found[k]) continue;
+    const rx = new RegExp(c.rx, 'i');
+    const cand = lines.filter(l => rx.test(l.t)).sort((a, b) => (/road|route|voie|rue/i.test(b.t) ? 1 : 0) - (/road|route|voie|rue/i.test(a.t) ? 1 : 0));
+    if (cand[0]) { const i = await roadTableInfo(run, cand[0].s, cand[0].t); if (i) found[k] = i; }
+  }
+  // 2b. one road table with a column holding the class (categorised layer in QGIS)
+  const missing = Object.keys(ROAD_CLASSES).filter(k => !found[k]);
+  if (missing.length) {
+    for (const l of lines.filter(l => /road|route|voie|voiri|rue|highway|street|reseau|réseau|osm/i.test(l.t))) {
+      const i = await roadTableInfo(run, l.s, l.t);
+      if (!i) continue;
+      let best = null;
+      const pref = (c) => (/type|class|categ|highway|hierarch|rang|niveau|statut/i.test(c) ? 0 : 1);
+      for (const col of [...i.text].sort((a, b) => pref(a) - pref(b))) {
+        try {
+          const hits = (await run(`SELECT ${missing.map(k => `bool_or(v ~* '${ROAD_CLASSES[k].rx}') AS "${k}"`).join(', ')}
+              FROM (SELECT ${qi(col)}::text AS v FROM ${qi(l.s)}.${qi(l.t)} LIMIT 20000) x`)).rows[0];
+          const n = missing.filter(k => hits[k]).length;
+          if (n && (!best || n > best.n)) best = { col, n, hits };
+        } catch (e) { /* column not readable: skip */ }
+      }
+      if (best) { missing.filter(k => best.hits[k]).forEach(k => { found[k] = { ...i, where: `${qi(best.col)}::text ~* '${ROAD_CLASSES[k].rx}'` }; }); break; }
+    }
+  }
+  return found;
+}
+// Where are the roads? Local database first (QGIS on the laptop), then Supabase (Render).
+// A good answer is kept 30 min; a failed search is NOT kept (tried again after 15 s), and never
+// replaces a good answer, so a slow moment of Supabase cannot hide the roads.
+async function roadSource(refresh) {
+  const good = ROADS.src && Object.keys(ROADS.src.classes).length;
+  if (!refresh && good && Date.now() - ROADS.t < 1800e3) return ROADS.src;
+  if (!refresh && !good && ROADS.src && Date.now() - ROADS.t < 15e3) return ROADS.src;
+  if (ROADS.pending) return ROADS.pending;
+  ROADS.pending = (async () => {
+    let src = { where: null, classes: {}, run: null, errors: [] };
+    for (const [where, run] of [['local', db.localQuery], ['cloud', cloudQ]]) {
+      try {
+        const classes = await findRoadsIn(run);
+        if (Object.keys(classes).length) { src = { where, classes, run, errors: src.errors }; break; }
+      } catch (e) { src.errors.push(`${where}: ${e.message.split('\n')[0]}`); }
+    }
+    if (Object.keys(src.classes).length) src.mask = await cityMask(src.run);
+    if (Object.keys(src.classes).length || !good) { ROADS.src = src; ROADS.t = Date.now(); }
+    else console.warn('Roads: new search failed, the previous tables are kept.', src.errors.join(' | '));
+    ROADS.pending = null;
+    return ROADS.src;
+  })().catch(e => { ROADS.pending = null; throw e; });
+  return ROADS.pending;
+}
+// Limit of the City of Yaoundé, so that only the roads of Yaoundé are drawn and measured.
+// It is the union of the districts (table "Yaounde") AND of all the quartier tables (any table named *quart*),
+// because some quartiers counted in Yaoundé stick out of the district polygons; a margin of
+// 300 m is added so the roads that serve the edge quartiers are kept whole.
+// Options (.env / Render): ROADS_CLIP_TABLE=public.Yaounde,public.quartier  ROADS_CLIP_BUFFER=300 (m)
+// ROADS_CLIP=0 shows all the roads.
+async function cityMask(run) {
+  if (process.env.ROADS_CLIP === '0') return null;
+  let names;
+  if (process.env.ROADS_CLIP_TABLE) names = process.env.ROADS_CLIP_TABLE.split(',').map(x => splitName(x.trim())).filter(x => x[1]);
+  else {
+    // the districts + every polygon table whose name speaks of quartiers (quartier, quartiers_yaounde…)
+    const polys = (await run(`SELECT f_table_schema AS s, f_table_name AS t FROM geometry_columns
+        WHERE f_table_schema NOT IN ('pg_catalog', 'information_schema', 'topology', 'tiger', 'tiger_data')
+          AND (type ILIKE '%POLYGON%' OR upper(type) = 'GEOMETRY')`)).rows;
+    names = polys.filter(p => /^yaound[eé]$/i.test(p.t) || /quart/i.test(p.t)).map(p => [p.s, p.t]);
+  }
+  const buf = Math.min(Math.max(parseFloat(process.env.ROADS_CLIP_BUFFER ?? '300') || 0, 0), 5000);
+  const parts = [], used = [];
+  // each table is read on its own, so one bad table (no SRID, broken shapes) does not stop the others
+  for (const [s, t] of names) {
+    try {
+      const g = (await run(`SELECT f_geometry_column AS g FROM geometry_columns WHERE f_table_schema = $1 AND f_table_name = $2 LIMIT 1`, [s, t])).rows[0];
+      if (!g) continue;
+      const G = qi(g.g);
+      // a layer saved without SRID: degrees -> 4326, metres -> UTM 32N
+      const fixed = `CASE WHEN ST_SRID(${G}) = 0 THEN ST_SetSRID(${G}, CASE WHEN abs(ST_X(ST_PointOnSurface(${G}))) <= 180 THEN 4326 ELSE 32632 END) ELSE ${G} END`;
+      const m = (await run(`SELECT ST_AsGeoJSON(ST_Transform(ST_Union(ST_Buffer(ST_Transform(ST_MakeValid(${fixed}), 32632), 0)), 4326), 7) AS j
+                              FROM ${qi(s)}.${qi(t)} WHERE ${G} IS NOT NULL AND NOT ST_IsEmpty(${G})`)).rows[0];
+      if (m && m.j) { parts.push(m.j); used.push(`${s}.${t}`); }
+    } catch (e) { console.warn(`Roads: ${s}.${t} not used for the limit of Yaoundé -`, e.message.split('\n')[0]); }
+  }
+  if (!parts.length) return null;
+  try {
+    const m = (await run(`SELECT ST_AsGeoJSON(ST_Transform(ST_SimplifyPreserveTopology(ST_Buffer(ST_Union(g), ${buf}), 15), 4326), 6) AS j
+        FROM (SELECT ST_Transform(ST_SetSRID(ST_GeomFromGeoJSON(x), 4326), 32632) AS g FROM unnest($1::text[]) AS x) z`, [parts])).rows[0];
+    if (m && m.j) return { table: used.join(' + ') + (buf ? ` (+${buf} m)` : ''), geojson: m.j };
+  } catch (e) { console.warn('Roads: limit of Yaoundé not built -', e.message.split('\n')[0]); }
+  return null;
+}
+
+// road geometry in UTM 32N (metres), whatever the SRID of the table
+const roadRaw = (c) => c.fix || !(c.use > 0) ? `ST_SetSRID(r.${qi(c.geom)}, ${c.use > 0 ? c.use : 32632})` : `r.${qi(c.geom)}`;
+const roadGeom = (c) => `ST_Transform(ST_Force2D(${roadRaw(c)}), 32632)`;
+const roadFrom = (c) => `${qi(c.schema)}.${qi(c.table)} r`;
+const roadName = (c) => c.name ? `NULLIF(trim(r.${qi(c.name)}::text), '')` : 'NULL::text';
+
+app.get('/api/roads/info', async (req, res) => {
+  if (req.query.refresh) microClear();
+  const src = await roadSource(!!req.query.refresh);
+  res.json({
+    database: src.where,
+    limited_to: src.mask ? src.mask.table : 'aucune limite (toutes les routes)',
+    classes: Object.fromEntries(Object.entries(src.classes).map(([k, c]) => [k, { label: ROAD_CLASSES[k].label, table: `${c.schema}.${c.table}`, filter: c.where, name_column: c.name, srid: c.srid, srid_used: c.use, corrected: c.fix, rows: c.rows, centre: c.centre, note: c.note }])),
+    errors: src.errors && src.errors.length ? src.errors : undefined,
+    message: Object.keys(src.classes).length ? undefined : 'Aucune table de routes trouvée (ni en local ni dans Supabase). ' + ((src.errors || []).join(' | ') || 'Voir les variables ROADS_* dans server.js.')
+  });
+});
+
+// Roads of one class inside the map view, simplified according to the zoom (GeoJSON, WGS84)
+app.get('/api/roads', async (req, res) => {
+  const k = String(req.query.class || ''), env = ['minLng', 'minLat', 'maxLng', 'maxLat'].map(x => parseFloat(req.query[x]));
+  if (!ROAD_CLASSES[k]) return res.status(400).json({ error: 'class = primary, secondary ou tertiary' });
+  if (env.some(v => !Number.isFinite(v))) return res.status(400).json({ error: 'bbox manquante' });
+  const z = parseFloat(req.query.z) || 14;
+  const tol = z >= 17 ? 0.3 : z >= 15 ? 1.5 : z >= 13 ? 5 : z >= 11 ? 15 : 40;     // metres
+  try {
+    const src = await roadSource();
+    const c = src.classes[k];
+    if (!c) return res.status(503).json({ error: 'Table des routes introuvable pour le moment' + ((src.errors || []).length ? ' : ' + src.errors.join(' | ') : ''), available: Object.keys(src.classes) });
+    const use = c.use > 0 ? c.use : 32632;
+    const bbox = `${roadRaw(c)} && ST_Transform(ST_MakeEnvelope($1, $2, $3, $4, 4326), ${use})`;
+    const filt = c.where ? 'AND ' + c.where.replace(/"([^"]+)"::text/, 'r."$1"::text') : '';
+    const r = src.mask
+      ? await src.run(`
+      WITH m AS (SELECT ST_SetSRID(ST_GeomFromGeoJSON($6::text), 4326) AS g),
+           mu AS (SELECT ST_Transform(g, ${use}) AS gu, ST_Transform(g, 32632) AS gm FROM m),
+           x AS (SELECT ${roadName(c)} AS name, ${roadGeom(c)} AS rg, mu.gm FROM ${roadFrom(c)}, mu
+                  WHERE ${bbox} AND ST_Intersects(${roadRaw(c)}, mu.gu) ${filt} LIMIT 6000)
+      SELECT name, ST_AsGeoJSON(ST_Transform(ST_SimplifyPreserveTopology(CASE WHEN ST_Within(rg, gm) THEN rg ELSE ST_CollectionExtract(ST_Intersection(rg, gm), 2) END, $5), 4326), 6) AS g FROM x`, [...env, tol, src.mask.geojson])
+      : await src.run(`
+      SELECT ${roadName(c)} AS name, ST_AsGeoJSON(ST_Transform(ST_SimplifyPreserveTopology(${roadGeom(c)}, $5), 4326), 6) AS g
+        FROM ${roadFrom(c)} WHERE ${bbox} ${filt} LIMIT 6000`, [...env, tol]);
+    res.set('Cache-Control', 'public, max-age=600');
+    res.json({ type: 'FeatureCollection', features: r.rows.filter(x => x.g && !/"coordinates":\[\]/.test(x.g)).map(x => ({ type: 'Feature', properties: { name: x.name, cls: k }, geometry: JSON.parse(x.g) })) });
+  } catch (e) {
+    logOnce('Roads Query Error:' + errText(e), 'Roads Query Error:', errText(e));
+    res.status(500).json({ error: 'Lecture des routes impossible', details: errText(e) });
+  }
+});
+
+// Shortest distance from a building / parcel (GeoJSON, WGS84) to the nearest road of each class.
+// Body: { geometry: {type: 'Polygon' | 'MultiPolygon', coordinates}, classes: ['primary', ...] }
+// Answer per class: { d (m), name, line: [[lng, lat] on the shape, [lng, lat] on the road] }
+app.post('/api/roads/distance', async (req, res) => {
+  const g = req.body && req.body.geometry;
+  const txt = typeof g === 'string' ? g : JSON.stringify(g || null);
+  if (!g || txt.length > 300000 || !/"(Multi)?Polygon"|"Point"|"(Multi)?LineString"/.test(txt)) return res.status(400).json({ error: 'Géométrie invalide' });
+  const want = (Array.isArray(req.body.classes) && req.body.classes.length ? req.body.classes : Object.keys(ROAD_CLASSES)).filter(k => ROAD_CLASSES[k]);
+  try {
+    const src = await roadSource();
+    if (!Object.keys(src.classes).length) return res.status(503).json({ error: 'Le serveur ne trouve pas les tables des routes pour le moment' + ((src.errors || []).length ? ' : ' + src.errors.join(' | ') : '') + '. Réessayez.' });
+    const out = {};
+    await Promise.all(want.map(async (k) => {
+      const c = src.classes[k];
+      if (!c) { out[k] = null; return; }
+      const use = c.use > 0 ? c.use : 32632;
+      const target = `ST_Transform(s.g, ${use})`;
+      const conds = [];
+      if (c.where) conds.push(c.where.replace(/"([^"]+)"::text/, 'r."$1"::text'));
+      if (src.mask) conds.push(`ST_Intersects(${roadRaw(c)}, ST_Transform(ST_SetSRID(ST_GeomFromGeoJSON($2::text), 4326), ${use}))`);
+      const r = await src.run(`
+        WITH s AS (SELECT ST_Transform(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($1::text), 4326)), 32632) AS g),
+        c AS (SELECT ${roadName(c)} AS name, ${roadGeom(c)} AS rg FROM ${roadFrom(c)}, s
+               ${conds.length ? 'WHERE ' + conds.join(' AND ') : ''}
+               ORDER BY ${roadRaw(c)} <-> ${target} LIMIT 12)
+        SELECT c.name, ST_Distance(c.rg, s.g) AS d, ST_AsGeoJSON(ST_Transform(ST_ShortestLine(s.g, c.rg), 4326), 7) AS line
+          FROM c, s ORDER BY 2 LIMIT 8`, src.mask ? [txt, src.mask.geojson] : [txt]);
+      const x = r.rows[0];
+      // the nearest road, and the nearest points of the other close roads (candidates for a distance by the road network)
+      out[k] = x ? { label: ROAD_CLASSES[k].label, d: Number(x.d), name: x.name, line: JSON.parse(x.line).coordinates,
+        cands: r.rows.map(y => { const l = JSON.parse(y.line).coordinates; return { d: Number(y.d), name: y.name, from: l[0], at: l[l.length - 1] }; }) } : null;
+    }));
+    res.json({ database: src.where, available: Object.keys(src.classes), roads: out });
+  } catch (e) {
+    logOnce('Road Distance Error:' + errText(e), 'Road Distance Error:', errText(e));
+    res.status(/geojson|parse/i.test(e.message) ? 400 : 500).json({ error: 'Mesure de distance impossible', details: errText(e) });
+  }
+});
+
+// At start: are the two databases reachable, and do they hold the map tables? Written only when
+// something is wrong, with what to do.
+async function checkDatabases() {
+  const want = ['Zonage_pos', 'Zonage_pduy', 'quartier', 'Yaounde', 'permis_construire', 'parcelle'];
+  const sql = `SELECT current_database() AS db, ${want.map((t, i) => `to_regclass('public."${t}"') IS NOT NULL AS t${i}`).join(', ')}`;
+  const res = {};
+  for (const [where, run] of [['locale', db.localQuery], ['Supabase', cloudQ]]) {
+    try { const r = (await run(sql)).rows[0]; res[where] = { db: r.db, missing: want.filter((t, i) => !r['t' + i]) }; }
+    catch (e) { res[where] = { err: errText(e), code: e.code || (e.errors && e.errors[0] && e.errors[0].code) }; }
+  }
+  const L = res.locale, C = res.Supabase, out = [];
+  if (C.err) out.push(`⚠️ Supabase injoignable (${C.err}).` + (/ENOTFOUND|EAI_AGAIN/.test(C.err + C.code) ? ' Adresse introuvable : pas d\'Internet, ou projet Supabase en pause (ouvrez supabase.com > votre projet > "Restore").'
+    : /ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|ECONNREFUSED/.test(C.err + C.code) ? ' Le réseau ne passe pas : utilisez dans .env l\'adresse du "Session pooler" de Supabase (…pooler.supabase.com:5432, IPv4) au lieu de db.xxx.supabase.co.'
+    : /password|authentication/i.test(C.err) ? ' Mot de passe Supabase refusé : vérifiez .env.' : ''));
+  else if (C.missing.length) out.push(`⚠️ Supabase (${C.db}) : tables absentes : ${C.missing.join(', ')}.`);
+  if (L.err && !/ECONNREFUSED/.test(L.err + L.code)) out.push(`⚠️ Base locale : ${L.err}`);
+  else if (!L.err && L.missing.length === want.length) out.push(`ℹ️ La base locale "${L.db}" ne contient pas les tables de MBANI : vérifiez le nom de la base dans .env (celle où QGIS a importé les couches)${C.err ? ', ou rendez Supabase joignable' : ''}.`);
+  else if (!L.err && L.missing.length) out.push(`ℹ️ Base locale "${L.db}" : tables absentes (lues dans Supabase) : ${L.missing.join(', ')}.`);
+  if (out.length) console.warn(out.join('\n'));
+}
+
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => {
   console.log(`Server running smoothly on http://localhost:${PORT}`);
+  checkDatabases();
   ensureSchema();   // adds the missing columns and tables (proprietaire_id, decisions, documents, users, journal, satellite)
 });
