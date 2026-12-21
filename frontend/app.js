@@ -300,13 +300,26 @@ const combinedGeom = (r) => r.parcel_and_building_geom || r.view_combined_geom;
 // Vertex lists in UTM for the details modal
 function vertices(r) {
   const pts = (raw) => raw ? ringWGS(raw).map((p, i) => { const [x, y] = toUTM(p[0], p[1]); return { index: i + 1, x: x.toFixed(4), y: y.toFixed(4) }; }) : [];
-  const out = { parcel: pts(r.parcel_geom), building: pts(r.building_geom) };
+  // several buildings on one parcel (MultiPolygon): the corners of each building, labelled "Bât. 2 · P3"
+  const bldPts = (raw) => {
+    const g = parseGeom(raw); if (!g) return [];
+    const geoms = g.geometries || [g.geometry || g];
+    const rings = geoms.flatMap(x => !x || !x.coordinates ? [] : x.type === 'Polygon' ? [x.coordinates[0]] : x.type === 'MultiPolygon' ? x.coordinates.map(p => p[0]) : []);
+    if (rings.length < 2) return pts(raw);
+    return rings.flatMap((ring, b) => ring.map((p, i) => { const ll = isUTM(p[0], p[1]) ? toWGS(p[0], p[1]) : p, [x, y] = toUTM(ll[0], ll[1]);
+      return { index: i + 1, label: `Bât. ${b + 1} · P${i + 1}`, x: x.toFixed(4), y: y.toFixed(4) }; }));
+  };
+  const out = { parcel: pts(r.parcel_geom), building: bldPts(r.building_geom) };
   if (!out.parcel.length && !out.building.length) out.parcel = pts(combinedGeom(r));
   return out;
 }
 
 // ---------- 5. Map, basemaps & overlays ----------
-const map = L.map('map', { zoomControl: false }).setView([3.848, 11.502], 12);
+// popups wide enough to read the distances and the checks
+L.Popup.prototype.options.maxWidth = 380;
+// zoom up to 22 (the images are enlarged beyond their last level instead of turning grey). Whole zoom
+// levels only: a half level stretches every image tile by 1.4 and makes the satellite image blurry.
+const map = L.map('map', { zoomControl: false, maxZoom: 22, zoomSnap: 1, zoomDelta: 1, wheelPxPerZoomLevel: 110 }).setView([3.848, 11.502], 12);
 
 // Graphic scale in two divisions (black / white), e.g. 0 — 2.5 — 5 km
 const metresPerPixel = () => 40075016.686 * Math.cos(map.getCenter().lat * Math.PI / 180) / Math.pow(2, map.getZoom() + 8);
@@ -367,11 +380,15 @@ const NorthArrow = L.Control.extend({
 });
 const northArrow = new NorthArrow().addTo(map);
 
-const tiles = (url, attribution, opts = {}) => L.tileLayer(url, { maxZoom: 19, attribution, ...opts });
-const google = (lyr) => tiles(`https://mt1.google.com/vt/lyrs=${lyr}&x={x}&y={y}&z={z}`, 'Map data © Google', { maxZoom: 20 });
+const tiles = (url, attribution, opts = {}) => L.tileLayer(url, { maxZoom: 22, maxNativeZoom: 19, attribution, ...opts });
+// Google layers, all with the same settings; on high-resolution screens the tiles are asked at double
+// definition (scale=2), so the image stays sharp
+const HD = (window.devicePixelRatio || 1) > 1.3 ? '&scale=2' : '';
+const google = (lyr) => tiles(`https://mt{s}.google.com/vt/lyrs=${lyr}&x={x}&y={y}&z={z}${HD}`, 'Map data © Google', { maxZoom: 22, maxNativeZoom: 20, subdomains: '0123', keepBuffer: 4 });
 const baseLayers = {
   'Google Satellite': google('s'),
   'Google Satellite Hybrid': google('y'),
+  'Google Maps (rues)': google('m'),
   'OpenStreetMap': location.protocol === 'file:'
     ? tiles('https://{s}.tile.openstreetmap.fr/osmfr/{z}/{x}/{y}.png', '&copy; OpenStreetMap contributors, OSM France', { subdomains: 'abc' })
     : tiles('https://tile.openstreetmap.org/{z}/{x}/{y}.png', '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'),
@@ -777,7 +794,7 @@ function vertexTable(pts, title) {
   return `<div ${wide}><span>${title} (${pts.length} Vertices)</span>
     <div style="max-height:130px;overflow-y:auto;margin-top:6px;border:1px solid #e2e8f0;border-radius:4px;">
       <table style="width:100%;font-size:11px;"><thead style="position:sticky;top:0;"><tr><th ${th}>Point</th><th ${th}>UTM Easting (X)</th><th ${th}>UTM Northing (Y)</th></tr></thead>
-      <tbody>${pts.map(p => `<tr><td ${td}>P${p.index}</td><td ${td}>${p.x} m E</td><td ${td}>${p.y} m N</td></tr>`).join('')}</tbody></table>
+      <tbody>${pts.map(p => `<tr><td ${td}>${p.label || 'P' + p.index}</td><td ${td}>${p.x} m E</td><td ${td}>${p.y} m N</td></tr>`).join('')}</tbody></table>
     </div></div>`;
 }
 
@@ -992,7 +1009,8 @@ async function uploadFiles(files) {
   const author = ($('doc-author') || {}).value || '';
   ss.set('mbani_agent', author);
   let ok = 0, saved = 0, sent = 0;
-  for (const [i, f0] of files.entries()) {
+  for (const [i, it] of files.entries()) {
+    const f0 = it instanceof File ? it : it.f, type = it instanceof File ? $('doc-type').value : it.type, comment = it instanceof File ? $('doc-comment').value.trim() : (it.comment || '');
     st.innerHTML = `⏳ Envoi ${i + 1}/${files.length} : ${esc(f0.name)}…`;
     try {
       const f = await compressImage(f0, ($('doc-color') || {}).checked);
@@ -1000,8 +1018,8 @@ async function uploadFiles(files) {
       saved += Math.max(0, f0.size - f.size); sent += f.size;
       const res = await fetch(`${API_BASE}${t.base}/documents`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type_document: $('doc-type').value, nom_fichier: f.name, mime_type: f.type || 'application/octet-stream',
-          data_base64: await toBase64(f), commentaire: $('doc-comment').value.trim() || null, auteur: author.trim() || null })
+        body: JSON.stringify({ type_document: type, nom_fichier: f.name, mime_type: f.type || 'application/octet-stream',
+          data_base64: await toBase64(f), commentaire: comment || null, auteur: author.trim() || null })
       });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(j.error || 'erreur ' + res.status);
@@ -1009,10 +1027,57 @@ async function uploadFiles(files) {
     } catch (e) { st.innerHTML = `<span style="color:#b91c1c;">❌ ${esc(f0.name)} : ${esc(e.message)}</span>`; await refreshDocList(); return; }
   }
   st.innerHTML = `<span style="color:#15803d;">✅ ${ok} document(s) archivé(s) ${esc(t.label)} — ${fmtSize(sent)} enregistrés${saved > 50 * 1024 ? ` (${fmtSize(saved)} économisés par la compression)` : ''}.</span>`;
-  $('doc-comment').value = '';
+  if ($('doc-comment')) $('doc-comment').value = '';
   await refreshDocList();
   renderPermitRowsBadges();
   if (t.dossierId) { const d = DOS.list.find(x => x.dossier_id === t.dossierId); if (d) d.nb_docs = (d.nb_docs || 0) + ok; }
+}
+// ---- Documents of a NEW file: chosen now, kept in the page, sent when the file is saved ----
+// (a document needs the number of the file, which exists only after "Enregistrer le dossier")
+DOCS.pending = [];
+function pendPanelHTML() {
+  return `<div class="doc-form">
+      <div class="doc-form-title">Joignez dès maintenant les pièces scannées : elles seront archivées avec le dossier quand vous cliquerez sur <b>💾 Enregistrer le dossier</b>.</div>
+      <div class="doc-row">
+        <label>Type de document<select id="pd-type">${DOCS.types.map(t => `<option>${esc(t)}</option>`).join('')}</select></label>
+        <label>Agent (nom)<input id="doc-author" maxlength="100" placeholder="ex. MBANI S." value="${esc(ss.get('mbani_agent') || AUTH.name || '')}"></label>
+      </div>
+      <label class="doc-wide">Commentaire (facultatif)<input id="pd-comment" maxlength="300" placeholder="ex. titre foncier, page 1/2"></label>
+      <div class="doc-actions">
+        <label class="doc-btn doc-btn-main">📷 Scanner avec la caméra<input id="pd-camera" type="file" accept="image/*" capture="environment" hidden></label>
+        <label class="doc-btn">📁 Choisir un fichier (PDF / image)<input id="pd-file" type="file" accept="application/pdf,image/jpeg,image/png,image/webp,image/tiff" multiple hidden></label>
+        <span class="doc-drop">ou glisser-déposer ici</span>
+      </div>
+      <label class="doc-check"><input id="doc-color" type="checkbox"> Garder la couleur (plus lourd ; utile pour les plans en couleur)</label>
+      <div id="pd-list" class="pd-list"></div>
+      <div id="doc-status" class="doc-status"></div>
+    </div>`;
+}
+function pendAdd(files, type, comment) {
+  files.forEach(f => {
+    if (!/^(application\/pdf|image\/)/.test(f.type)) return;
+    if (DOCS.pending.some(p => p.f === f)) return;
+    DOCS.pending.push({ f, type: type || ($('pd-type') || {}).value || 'Autre', comment: comment ?? (($('pd-comment') || {}).value || '').trim() });
+  });
+  if ($('pd-comment') && comment === undefined) $('pd-comment').value = '';
+  pendList();
+}
+function pendList() {
+  const b = $('pd-list'); if (!b) return;
+  b.innerHTML = DOCS.pending.length
+    ? DOCS.pending.map((p, i) => `<div class="pd-item">📄 <b>${esc(p.type)}</b> · ${esc(p.f.name)} <small>(${fmtSize(p.f.size)}${p.comment ? ' · ' + esc(p.comment) : ''})</small><button type="button" title="Retirer" onclick="DOCS.pending.splice(${i},1);pendList()">✕</button></div>`).join('') +
+      `<div class="doc-muted" style="font-size:11.5px">${DOCS.pending.length} document(s) en attente : ils seront envoyés à l'enregistrement du dossier.</div>`
+    : '<p class="doc-muted">Aucun document joint pour l\'instant (titre foncier, CNI, plans, certificat d\'urbanisme, quittance…).</p>';
+}
+function pendInit() {
+  ['pd-camera', 'pd-file'].forEach(id => on(id, 'change', (e) => { pendAdd([...e.target.files]); e.target.value = ''; }));
+  const drop = $('doc-box');
+  if (drop) {
+    drop.addEventListener('dragover', (e) => { if (!DOS.cur || DOS.cur.dossier_id) return; e.preventDefault(); drop.classList.add('drag'); });
+    drop.addEventListener('dragleave', () => drop.classList.remove('drag'));
+    drop.addEventListener('drop', (e) => { if (!DOS.cur || DOS.cur.dossier_id) return; e.preventDefault(); drop.classList.remove('drag'); pendAdd([...e.dataTransfer.files]); });
+  }
+  pendList();
 }
 async function deleteDocument(docId) {
   if (!confirmDelete(docId)) return;
@@ -1071,7 +1136,7 @@ function decisionPanelHTML(r) {
 const DOS = { list: [], loaded: false, f: { statut: 'En attente', annee: 'all', arr: 'all', q: '' }, cur: null, layer: L.layerGroup() };
 layersCtl.addOverlay(DOS.layer, 'Dossiers déposés (en attente / refusés)');
 const DOS_COLOR = { 'En attente': '#d97706', 'Refusé': '#b91c1c' };
-const dosBadge = (d) => decisionBadge({ _dossier: true, decision: d.decision });
+const dosBadge = (d) => decisionBadge({ _dossier: true, decision: d.decision }) + (d.local ? ' <span class="loc-badge" title="Enregistré dans la base locale de ce poste : pas encore dans Supabase">💾 local</span>' : '');
 // Location of a file: projected coordinates (UTM 32N) first, geographic in brackets
 const locText = (lat, lng) => { try { const [x, y] = toUTM(lng, lat); return `📍 UTM 32N : X ${x.toFixed(2)} m E · Y ${y.toFixed(2)} m N <small>(${lat.toFixed(6)}, ${lng.toFixed(6)})</small>`; } catch (e) { return `📍 ${lat.toFixed(6)}, ${lng.toFixed(6)}`; } };
 const safeUTM = (lng, lat) => { try { return ' · UTM ' + fmtUTM(lng, lat); } catch (e) { return ''; } };
@@ -1094,17 +1159,23 @@ function updateDossierCount() {
   document.querySelectorAll('.dos-count').forEach(el => { el.textContent = n; el.style.display = n ? '' : 'none'; });
 }
 // Map: files with a location, orange = stand-by, red = refused (authorised files are the permits themselves)
+// popup of a file on the map: who, status, documents, and the actions
+const dosPopup = (d) => `<div style="font-size:13px;"><b>Dossier ${esc(d.numero_dossier || '')}</b><br>${dosBadge(d)}<br>${esc(d.proprietaire_nom)}${d.quartier ? ' · ' + esc(d.quartier) : ''}<br>
+  Déposé le ${fmtDay(fullDate(d.date_depot))}${d.decision === 'En attente' ? ` · ${waitDays(d)} j d'attente` : ''}${d.nb_docs ? `<br>📎 ${d.nb_docs} document(s) scanné(s)` : ''}<br>
+  <a href="#" onclick="openDossiers(${d.dossier_id}); return false;">📂 Ouvrir le dossier</a>${d.local ? ` · <a href="#" onclick="openDossiers(${d.dossier_id}); setTimeout(() => syncDossier(${d.dossier_id}), 300); return false;">☁️ Envoyer dans Supabase</a>` : ''}</div>`;
 function renderDossierLayer() {
   DOS.layer.clearLayers();
   if (!isStaffUser()) return;
+  // like the permits: plot outlined, building filled; a click opens the file
   DOS.list.filter(d => d.parcelle_geojson && DOS_COLOR[d.decision]).forEach(d => {
-    plotRings(d.parcelle_geojson).forEach(r => L.polygon(r.map(([lng, lat]) => [lat, lng]), { color: DOS_COLOR[d.decision], weight: 2, dashArray: '5 4', fillOpacity: .12, interactive: false }).addTo(DOS.layer));
+    plotRings(d.parcelle_geojson).forEach(r => L.polygon(r.map(([lng, lat]) => [lat, lng]), { color: DOS_COLOR[d.decision], weight: 2.5, dashArray: d.local ? '2 5' : '6 4', fillColor: '#fde047', fillOpacity: .15 }).bindPopup(dosPopup(d)).addTo(DOS.layer));
+  });
+  DOS.list.filter(d => d.batiment_geojson && DOS_COLOR[d.decision]).forEach(d => {
+    plotRings(d.batiment_geojson).forEach(r => L.polygon(r.map(([lng, lat]) => [lat, lng]), { color: '#991b1b', weight: 1.5, fillColor: '#ef4444', fillOpacity: .55 }).bindPopup(dosPopup(d)).addTo(DOS.layer));
   });
   DOS.list.filter(d => d.lat && d.lng && DOS_COLOR[d.decision]).forEach(d => {
     L.circleMarker([+d.lat, +d.lng], { radius: 7, color: '#fff', weight: 2, fillColor: DOS_COLOR[d.decision], fillOpacity: .95 })
-      .bindPopup(`<div style="font-size:13px;"><b>Dossier ${esc(d.numero_dossier || '')}</b><br>${dosBadge(d)}<br>${esc(d.proprietaire_nom)}<br>
-        Déposé le ${fmtDay(fullDate(d.date_depot))}${d.decision === 'En attente' ? ` · ${waitDays(d)} j d'attente` : ''}<br>
-        <a href="#" onclick="openDossiers(${d.dossier_id}); return false;">Ouvrir le dossier</a></div>`)
+      .bindPopup(dosPopup(d))
       .addTo(DOS.layer);
   });
   if (DOS.layer.getLayers().length && !map.hasLayer(DOS.layer)) DOS.layer.addTo(map);
@@ -1122,6 +1193,7 @@ function closeDossiers() {
   dlg.classList.remove('open', 'picking'); setHTML('dos-body', ''); DOS.cur = null;
   const b = $('dos-back'); if (b) b.remove();
   DOS.plot.clearLayers();
+  renderDossierLayer();
 }
 function dossierRows() {
   const f = DOS.f, q = normTxt(f.q);
@@ -1150,13 +1222,16 @@ function renderDossierList() {
     </div>
     ${DOS.error && !DOS.loaded ? `<p style="color:#b91c1c;">❌ Registre indisponible : ${esc(DOS.error)}</p>` : ''}
     <div class="table-scroll dos-scroll"><table class="an-table dos-table">
-      <thead><tr><th>N° dossier</th><th>Dépôt</th><th>Propriétaire</th><th>Localisation</th><th>Projet</th><th>Statut</th><th>📎</th></tr></thead>
+      <thead><tr><th>N° dossier</th><th>Dépôt</th><th>Propriétaire</th><th>Localisation</th><th>Projet</th><th>Statut</th><th>📎</th><th></th></tr></thead>
       <tbody>${rows.map(d => `<tr onclick="openDossier(${d.dossier_id})">
         <td><b>${esc(d.numero_dossier || '')}</b></td><td>${fmtDay(fullDate(d.date_depot))}</td><td>${esc(d.proprietaire_nom)}</td>
         <td>${esc(d.arrondissement || '—')}${d.quartier ? '<br><small class="doc-muted">' + esc(d.quartier) + '</small>' : ''}${d.lat ? ' 📍' : ''}</td>
         <td>${esc([d.nature_travaux, d.usage_bati].filter(Boolean).join(' · ') || '—')}</td>
         <td>${dosBadge(d)}<br><small class="doc-muted">${d.decision === 'En attente' ? `depuis ${waitDays(d)} j` : d.decision === 'Accordé' ? 'permis ' + esc(d.numero_permis || '') : fmtDay(fullDate(d.date_decision))}</small></td>
-        <td>${d.nb_docs || ''}</td></tr>`).join('') || `<tr><td colspan="7" class="muted">Aucun dossier pour ce choix.</td></tr>`}</tbody>
+        <td>${d.nb_docs || ''}</td>
+        <td onclick="event.stopPropagation()">${d.decision === 'Accordé' ? '' : d.local
+          ? `<button type="button" class="dos-quick" onclick="openDossier(${d.dossier_id}); setTimeout(() => syncDossier(${d.dossier_id}), 200)" title="Envoyer ce dossier (et ses documents) dans Supabase">☁️ Envoyer</button>`
+          : isAdmin() ? `<button type="button" class="dos-quick ok" onclick="dosQuickAccord(${d.dossier_id})" title="Accorder le permis : il est enregistré dans la base des permis (Supabase)">✔ Accorder</button>` : ''}</td></tr>`).join('') || `<tr><td colspan="8" class="muted">Aucun dossier pour ce choix.</td></tr>`}</tbody>
     </table></div>
     <p class="doc-muted">${rows.length} dossier(s) affiché(s).</p>`);
   const qi = $('dos-q');
@@ -1170,13 +1245,14 @@ const DOS_FORM = [
   ['Dossier', [['numero_dossier', 'N° de dossier (vide = automatique)'], ['date_depot', 'Date de dépôt', 'date']]],
   ['Propriétaire', [['proprietaire_nom', 'Nom complet *'], ['telephone', 'Téléphone'], ['cni', 'N° CNI'], ['nui', 'NUI'], ['email', 'E-mail'], ['adresse', 'Adresse']]],
   ['Terrain', [['arrondissement', 'Arrondissement', 'arr'], ['quartier', 'Quartier'], ['lieu_dit', 'Lieu-dit'], ['titre_foncier', 'N° titre foncier'], ['superficie_m2', 'Superficie (m²)', 'number']]],
-  ['Projet', [['nature_travaux', 'Nature des travaux', 'nature'], ['usage_bati', 'Usage'], ['nombre_niveaux', 'Niveaux (ex. R+2)'], ['cout_estime', 'Coût estimé'], ['architecte', 'Architecte']]]
+  ['Projet', [['nature_travaux', 'Nature des travaux', 'nature'], ['usage_bati', 'Usage'], ['nombre_niveaux', 'Niveaux (ex. R+2)'], ['hauteur_m', 'Hauteur du bâtiment (m)', 'height'], ['cout_estime', 'Coût estimé'], ['architecte', 'Architecte']]]
 ];
 const NATURES = ['Construction neuve', 'Extension', 'Surélévation', 'Réhabilitation', 'Clôture', 'Démolition / reconstruction'];
 function fieldHTML([k, label, type], d, ro) {
   const v = d[k] ?? '', dis = ro ? ' disabled' : '';
   if (type === 'arr') return `<label>${label}<select id="df-${k}"${dis}><option value="">—</option>${[1, 2, 3, 4, 5, 6, 7].map(n => `<option${v === 'Yaoundé ' + n ? ' selected' : ''}>Yaoundé ${n}</option>`).join('')}</select></label>`;
   if (type === 'nature') return `<label>${label}<input id="df-${k}" list="df-natures" value="${esc(v)}"${dis}></label>`;
+  if (type === 'height') return `<label>${label}<input id="df-${k}" type="number" min="0" max="300" step="0.1" inputmode="decimal" placeholder="vide = 3 m par niveau" value="${esc(v)}"${dis}></label>`;
   if (type === 'date') return `<label>${label}<input id="df-${k}" type="date" value="${isoDay(v) || (d.dossier_id ? '' : isoDay(new Date().toISOString()))}"${dis}></label>`;
   return `<label>${label}<input id="df-${k}"${type === 'number' ? ' type="number" min="0" step="any"' : ''} value="${esc(v)}"${dis}></label>`;
 }
@@ -1185,12 +1261,14 @@ async function openDossier(id) {
   let d = isNew ? { decision: 'En attente' } : DOS.list.find(x => x.dossier_id === id);
   if (!d) { renderDossierList(); return; }
   DOS.cur = { ...d };
-  const staff = isStaffUser(), ro = !staff || d.decision === 'Accordé';
+  const staff = isStaffUser(), ro = !staff || d.decision === 'Accordé' || !!d.local;
   setHTML('dos-body', `
     <div class="cv-head">
       ${staff ? '<button class="btn-details" type="button" onclick="renderDossierList()">← Registre</button>' : ''}
       <h3>${isNew ? '➕ Nouveau dossier' : `Dossier ${esc(d.numero_dossier || '')}`} ${isNew ? '' : dosBadge(d)}</h3>
       <button class="btn-details" type="button" onclick="closeDossiers()">✕</button></div>
+    ${d.local ? `<div class="loc-banner">💾 Ce dossier a été enregistré dans la <b>base locale</b> de ce poste (Supabase était injoignable). Il est affiché sur la carte, avec ses documents, mais il n'est pas encore dans Supabase.
+      <button type="button" class="btn-details" onclick="syncDossier(${d.dossier_id})">☁️ Confirmer et envoyer dans Supabase</button><span id="sync-st"></span></div>` : ''}
     ${isNew ? '' : `<div class="dec-view">
       <div><span>Dépôt</span>${fmtDay(fullDate(d.date_depot))}</div>
       <div><span>${d.decision === 'En attente' ? 'En attente depuis' : 'Délai de décision'}</span>${waitDays(d) ?? '—'} jour(s)</div>
@@ -1206,19 +1284,42 @@ async function openDossier(id) {
           <button class="btn-details" type="button" onclick="gpsDossierPoint()">📡 Ma position GPS</button>`}
         ${d.lat ? `<button class="btn-details" type="button" onclick="zoomDossier()">🔎 Voir sur la carte</button>` : ''}</div>
         <div class="dos-bornes">
-          <label>Coordonnées des bornes de la parcelle (une borne par ligne)
+          <label>▭ Bornes de la parcelle (une borne par ligne)
             <textarea id="df-coords" rows="6" spellcheck="false"${ro ? ' disabled' : ''} placeholder="X  Y en mètres (UTM 32N, ou 33N : converti automatiquement), une borne par ligne, ex. :&#10;776100.7  425449.9&#10;776125.3  425452.1&#10;776122.8  425430.6&#10;776098.4  425428.0&#10;&#10;ou latitude, longitude : 3.845485, 11.486030&#10;Plusieurs polygones : une ligne vide entre eux (le WKT de QGIS est accepté)">${esc(plotToText(d.parcelle_geojson))}</textarea></label>
-          ${ro ? (d.parcelle_geojson ? '<button class="btn-details" type="button" onclick="traceDossierPlot(true, true)">📐 Voir la parcelle et son analyse</button>' : '')
-               : '<button class="btn-details dos-trace" type="button" onclick="traceDossierPlot(true)">📐 Tracer la parcelle et analyser le site</button>'}
+          ${ro ? (d.parcelle_geojson ? '<button class="btn-details" type="button" onclick="traceDossierPlot(true, true)">📐 Voir la parcelle, le bâtiment et l\'analyse</button>' : '')
+               : ''}
+          <label class="dos-bati-lbl">🏠 Coins du bâtiment — emprise au sol (facultatif)
+            <textarea id="df-bati" rows="4" spellcheck="false"${ro ? ' disabled' : ''} placeholder="Même format que la parcelle : X  Y, un coin par ligne.&#10;Plusieurs bâtiments : une ligne vide entre eux.&#10;ex. :&#10;776105.2  425445.0&#10;776118.9  425446.3&#10;776117.6  425434.1&#10;776103.8  425432.9">${esc(plotToText(d.batiment_geojson))}</textarea></label>
+          ${ro ? ''
+               : '<span class="bh-btns"><button class="btn-details sc-open" type="button" onclick="scOpen()" title="Ouvrir le scan du plan, cliquer les bornes puis les coins du bâtiment">📷 Lire le bâtiment sur le plan scanné</button><button class="btn-details" type="button" onclick="bhOpen()" title="Calculer les coins du bâtiment à partir des bornes de la parcelle et des cotes du plan de masse">🧭 Par les cotes du plan</button></span><div id="bh-box" class="bh-box"></div><button class="btn-details dos-trace" type="button" onclick="traceDossierPlot(true)">📐 Tracer la parcelle et le bâtiment, analyser le site</button>'}
         </div>
         <div id="df-site" class="dos-site">${d.zone_code ? `<b>Zone enregistrée :</b> ${esc(d.zone_code)} – ${esc(d.zone_vocation || '')}` : ''}</div>
       </fieldset>
       ${staff ? `<label class="dos-wide">Observations internes<input id="df-observations" maxlength="500" value="${esc(d.observations || '')}"${ro ? ' disabled' : ''}></label>` : ''}
       <datalist id="df-natures">${NATURES.map(n => `<option>${n}</option>`).join('')}</datalist>
     </div>
+    ${isNew && staff ? `<h4 class="sat-h">⚖️ Statut du dossier à l'enregistrement</h4>
+      <div class="ns-box">
+        <div class="ns-chips">
+          <label><input type="radio" name="ns" value="En attente" checked onchange="nsShow()"> ⏳ En attente</label>
+          ${isAdmin() ? `<label><input type="radio" name="ns" value="Accordé" onchange="nsShow()"> ✔ Accordé</label>
+          <label><input type="radio" name="ns" value="Refusé" onchange="nsShow()"> ✖ Refusé</label>` : ''}
+        </div>
+        <div id="ns-acc" class="dec-form" style="display:none">
+          <label>N° du permis de construire *<input id="ns-num" placeholder="ex. 245/PC/CUY/Y4/2026"></label>
+          <label>N° de l'arrêté<input id="ns-arrete"></label>
+          <label>Date de la décision<input id="ns-date" type="date" value="${isoDay(new Date().toISOString())}"></label>
+          <p class="doc-muted dec-wide">À l'enregistrement, le permis est créé directement dans Supabase (base des permis), avec sa parcelle, son bâtiment et ses documents.</p>
+        </div>
+        <div id="ns-ref" class="dec-form" style="display:none">
+          <label class="dec-wide">Motif du refus *<input id="ns-motif" maxlength="500" placeholder="ex. parcelle en zone inondable"></label>
+          <label>Date de la décision<input id="ns-rdate" type="date" value="${isoDay(new Date().toISOString())}"></label>
+        </div>
+        ${isAdmin() ? '' : '<p class="doc-muted">Le dossier est enregistré « En attente » ; l\'administrateur l\'accordera ou le refusera.</p>'}
+      </div>` : ''}
     ${ro ? '' : `<div class="dos-actions"><button class="doc-btn doc-btn-main" type="button" onclick="saveDossier()">💾 ${isNew ? 'Enregistrer le dossier' : 'Enregistrer les modifications'}</button><span id="dos-status" class="doc-status"></span></div>`}
     ${!isNew && isAdmin() && d.decision !== 'Accordé' ? `
-      <h4 class="sat-h">⚖️ Décision du Maire</h4>
+      <h4 class="sat-h" id="dd-anchor">⚖️ Décision du Maire</h4>
       <div class="dos-decide">
         <div class="dec-form">
           <label>Date de la décision<input id="dd-date" type="date" value="${isoDay(new Date().toISOString())}"></label>
@@ -1237,8 +1338,12 @@ async function openDossier(id) {
         </div>
         <div id="dd-status" class="doc-status"></div>
       </div>` : ''}
-    ${isNew ? '' : `<h4 class="sat-h">📎 Documents scannés du dossier</h4><div id="doc-box">${docPanelHTML(dossierTarget(d), staff && d.decision !== 'Accordé')}</div>`}`);
-  if (!isNew) loadDocuments(dossierTarget(d));
+    <h4 class="sat-h">📎 Documents scannés du dossier</h4><div id="doc-box">${isNew ? pendPanelHTML() : docPanelHTML(dossierTarget(d), staff && d.decision !== 'Accordé')}</div>`);
+  if (!isNew && !d.local) loadDocuments(dossierTarget(d));
+  else if (d.local) setHTML('doc-box', `<p class="doc-muted">${d.nb_docs || 0} document(s) gardé(s) dans la base locale : ils partiront dans Supabase avec le dossier.</p>`);
+  // the plot of a saved file stays drawn on the map
+  if (!isNew && d.parcelle_geojson) setTimeout(() => traceDossierPlot(false, true).catch(() => {}), 50);
+  else { DOCS.pending = []; pendInit(); }
 }
 function readDossierForm() {
   const o = {};
@@ -1249,16 +1354,32 @@ function readDossierForm() {
     o.parcelle = DOS.cur.parcelle || null;
     o.zone_code = DOS.cur.zone_code || null; o.zone_vocation = DOS.cur.zone_vocation || null;
   }
+  if (DOS.cur.batiChanged) o.batiment = DOS.cur.batiment || null;
   return o;
+}
+function nsShow() {
+  const v = (document.querySelector('input[name="ns"]:checked') || {}).value;
+  if ($('ns-acc')) $('ns-acc').style.display = v === 'Accordé' ? '' : 'none';
+  if ($('ns-ref')) $('ns-ref').style.display = v === 'Refusé' ? '' : 'none';
+  const b = document.querySelector('.dos-actions .doc-btn-main');
+  if (b && !DOS.cur.dossier_id) b.textContent = v === 'Accordé' ? '💾 Enregistrer et accorder le permis' : v === 'Refusé' ? '💾 Enregistrer le dossier refusé' : '💾 Enregistrer le dossier';
 }
 async function saveDossier() {
   const st = $('dos-status'), body = readDossierForm(), isNew = !DOS.cur.dossier_id;
   if (!body.proprietaire_nom) { st.innerHTML = '<span style="color:#b91c1c;">❌ Le nom du propriétaire est obligatoire.</span>'; return; }
+  // status chosen for a new file (En attente / Accordé / Refusé), checked before anything is saved
+  const ns = isNew ? ((document.querySelector('input[name="ns"]:checked') || {}).value || 'En attente') : null;
+  const nsv = ns === 'Accordé' ? { num: $('ns-num').value.trim(), arrete: $('ns-arrete').value.trim(), date: $('ns-date').value }
+    : ns === 'Refusé' ? { motif: $('ns-motif').value.trim(), date: $('ns-rdate').value } : null;
+  if (ns === 'Accordé' && !nsv.num) { st.innerHTML = '<span style="color:#b91c1c;">❌ Le N° du permis est obligatoire pour un dossier accordé.</span>'; $('ns-num').focus(); return; }
+  if (ns === 'Refusé' && !nsv.motif) { st.innerHTML = '<span style="color:#b91c1c;">❌ Indiquez le motif du refus.</span>'; $('ns-motif').focus(); return; }
   // bornes typed (or changed) but not traced yet: trace and analyse them now, without leaving the form
-  const txt = $('df-coords') ? $('df-coords').value.trim() : '';
-  if (txt !== (DOS.cur.tracedText ?? plotToText(DOS.cur.parcelle_geojson))) {
-    if (!txt) Object.assign(DOS.cur, { parcelle: null, zone_code: null, zone_vocation: null, plotChanged: true, tracedText: '' });
-    else if (!(await traceDossierPlot(false))) { st.innerHTML = '<span style="color:#b91c1c;">❌ Corrigez les coordonnées des bornes (voir ci-dessus).</span>'; return; }
+  const txt = $('df-coords') ? $('df-coords').value.trim() : '', btxt = $('df-bati') ? $('df-bati').value.trim() : '';
+  const pCh = txt !== (DOS.cur.tracedText ?? plotToText(DOS.cur.parcelle_geojson)), bCh = btxt !== (DOS.cur.tracedBati ?? plotToText(DOS.cur.batiment_geojson));
+  if (pCh || bCh) {
+    if (!txt && btxt) { st.innerHTML = '<span style="color:#b91c1c;">❌ Saisissez aussi les bornes de la parcelle : le bâtiment est contrôlé par rapport à elle.</span>'; return; }
+    if (!txt) Object.assign(DOS.cur, { parcelle: null, zone_code: null, zone_vocation: null, plotChanged: true, tracedText: '', batiment: null, batiChanged: true, tracedBati: '' });
+    else if (!(await traceDossierPlot(false))) { st.innerHTML = '<span style="color:#b91c1c;">❌ Corrigez les coordonnées de la parcelle ou du bâtiment (voir ci-dessus).</span>'; return; }
     Object.assign(body, readDossierForm());
   }
   st.innerHTML = '⏳ Enregistrement…';
@@ -1267,9 +1388,46 @@ async function saveDossier() {
     const i = DOS.list.findIndex(x => x.dossier_id === d.dossier_id);
     if (i >= 0) DOS.list[i] = d; else DOS.list.unshift(d);
     renderDossierLayer(); updateDossierCount();
+    const pending = isNew ? DOCS.pending.slice() : [];
     await openDossier(d.dossier_id);
-    setHTML('dos-status', `<span style="color:#15803d;">✅ Dossier ${esc(d.numero_dossier || '')} enregistré${isNew ? ' — vous pouvez maintenant ajouter les documents scannés' : ''}.</span>`);
+    setHTML('dos-status', d.local
+      ? `<span style="color:#b45309;">💾 Dossier ${esc(d.numero_dossier || '')} enregistré dans la base locale (Supabase injoignable). Il reste sur la carte ; cliquez « ☁️ Confirmer et envoyer dans Supabase » quand la connexion revient.</span>`
+      : `<span style="color:#15803d;">✅ Dossier ${esc(d.numero_dossier || '')} enregistré dans Supabase${isNew && !pending.length ? ' — vous pouvez maintenant ajouter les documents scannés' : ''}. Il reste affiché sur la carte ; pour en faire un permis, utilisez « Décision du Maire » → Accorder.</span>`);
+    // the documents joined before saving are archived now, each with its own type
+    if (pending.length && !d.local && DOCS.current && DOCS.current.dossierId === d.dossier_id) { DOCS.pending = []; await uploadFiles(pending); }
+    // the decision chosen in the form is applied now (after the documents, so they follow the permit)
+    if (ns && ns !== 'En attente' && !d.local) {
+      try {
+        if (ns === 'Accordé') {
+          const j = await apiJSON(`/api/dossiers/${d.dossier_id}/accorder`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ numero_permis: nsv.num, arrete_number: nsv.arrete || null, date_decision: nsv.date || null, observation: null }) });
+          DOS.list[DOS.list.findIndex(x => x.dossier_id === j.dossier.dossier_id)] = j.dossier;
+          await openDossier(d.dossier_id);
+          $('dos-body').insertAdjacentHTML('afterbegin', `<div class="dos-ok">✅ Dossier enregistré et permis <b>${esc(nsv.num)}</b> accordé dans Supabase${j.parcel_created ? ', avec sa parcelle' : ''}${j.building_created ? ' et son bâtiment' : ''}.</div>`);
+          loadBuildingPermit();
+        } else {
+          const x = await apiJSON(`/api/dossiers/${d.dossier_id}/decision`, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ decision: 'Refusé', motif: nsv.motif, date_decision: nsv.date || null }) });
+          DOS.list[DOS.list.findIndex(y => y.dossier_id === x.dossier_id)] = x;
+          await openDossier(d.dossier_id);
+          setHTML('dos-status', '<span style="color:#15803d;">✅ Dossier enregistré comme refusé.</span>');
+        }
+        renderDossierLayer(); updateDossierCount();
+      } catch (e) { setHTML('dos-status', `<span style="color:#b45309;">Dossier enregistré « En attente », mais la décision n'a pas pu être appliquée : ${esc(e.message)}. Utilisez « Décision du Maire » ci-dessous.</span>`); }
+    } else if (ns && ns !== 'En attente' && d.local) setHTML('dos-status', $('dos-status').innerHTML + '<br><span style="color:#b45309">La décision sera à donner après l\'envoi dans Supabase.</span>');
+    else if (pending.length && d.local) setHTML('dos-status', $('dos-status').innerHTML + '<br><span style="color:#b45309">Les documents seront à joindre après l\'envoi dans Supabase.</span>');
   } catch (e) { st.innerHTML = `<span style="color:#b91c1c;">❌ ${esc(e.message)}</span>`; }
+}
+// a file saved locally (Supabase out of reach) is sent to Supabase, with its scanned documents
+async function syncDossier(id) {
+  setHTML('sync-st', ' ⏳ Envoi dans Supabase…');
+  try {
+    const j = await apiJSON('/api/dossiers/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
+    await loadDossiers();
+    const s = (j.sent || [])[0];
+    if (s) { await openDossier(s.cloud); setHTML('dos-status', `<span style="color:#15803d;">✅ Dossier envoyé dans Supabase avec ses documents. Vous pouvez maintenant le compléter, puis le confirmer (Accorder) pour créer le permis.</span>`); }
+    else setHTML('sync-st', ' ✅ Déjà dans Supabase.');
+  } catch (e) { setHTML('sync-st', ` <span style="color:#b91c1c">❌ ${esc(e.message)}</span>`); }
 }
 async function decideDossier(decision) {
   const st = $('dd-status'), motif = $('dd-motif').value.trim();
@@ -1284,6 +1442,14 @@ async function decideDossier(decision) {
     setHTML('dd-status', `<span style="color:#15803d;">✅ Dossier ${decision === 'Refusé' ? 'refusé' : 'remis en attente'}.</span>`);
   } catch (e) { st.innerHTML = `<span style="color:#b91c1c;">❌ ${esc(e.message)}</span>`; }
 }
+// from the register: open the file directly on "Accorder", with the permit number to type
+async function dosQuickAccord(id) {
+  await openDossier(id);
+  const box = $('dd-accord'); if (!box) return;
+  box.style.display = '';
+  $('dd-anchor').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  setTimeout(() => $('dd-num') && $('dd-num').focus(), 400);
+}
 async function accordDossier() {
   const st = $('dd-status'), num = $('dd-num').value.trim();
   if (!num) { st.innerHTML = '<span style="color:#b91c1c;">❌ Le N° du permis est obligatoire.</span>'; $('dd-num').focus(); return; }
@@ -1295,7 +1461,8 @@ async function accordDossier() {
     renderDossierLayer(); updateDossierCount();
     await openDossier(j.dossier.dossier_id);
     setHTML('dd-status', '');
-    $('dos-body').insertAdjacentHTML('afterbegin', `<div class="dos-ok">✅ Permis <b>${esc(num)}</b> accordé et enregistré dans Supabase${j.parcel_created ? ', avec sa parcelle (bornes du dossier)' : ''}${j.saved_local ? ' et dans la base locale' : ''}. Il apparaît maintenant dans le registre des permis${j.parcel_created ? ' et sur la carte' : ''}.</div>`);
+    $('dos-body').insertAdjacentHTML('afterbegin', `<div class="dos-ok">✅ Permis <b>${esc(num)}</b> accordé et enregistré dans Supabase${j.parcel_created ? ', avec sa parcelle (bornes du dossier)' : ''}${j.building_created ? ' et l\'emprise du bâtiment' : ''}${j.saved_local ? ' et dans la base locale' : ''}. Il apparaît maintenant dans le registre des permis${j.parcel_created ? ' et sur la carte' : ''}.</div>`);
+    if (j.building_note) $('dos-body').insertAdjacentHTML('afterbegin', `<div class="site-warn">⚠️ ${esc(j.building_note)}</div>`);
     loadBuildingPermit();                                  // the new permit joins the register
   } catch (e) { st.innerHTML = `<span style="color:#b91c1c;">❌ ${esc(e.message)}</span>`; }
 }
@@ -1392,13 +1559,13 @@ const fmtXY = (v) => (+v).toFixed(4);                // coordinates written as o
 const fmtM = (v) => (+v).toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 4 }).replace(/ | /g, ' ');
 
 // Projected coordinates of the corners (WGS 84 / UTM 32N), per polygon, with the centre of the plot
-function utmTableHTML(rings) {
+function utmTableHTML(rings, title = '📍 Bornes de la parcelle · UTM 32N (EPSG:32632)', pre = 'B', word = 'Polygone', open = true) {
   let k = 0;
   const all = rings.flat(), cx = all.reduce((t, p) => t + p.xy[0], 0) / all.length, cy = all.reduce((t, p) => t + p.xy[1], 0) / all.length;
-  return `<details class="site-xy" open><summary>📍 Coordonnées projetées · UTM 32N (EPSG:32632)</summary>
-    <table><thead><tr><th>Borne</th><th>X (m E)</th><th>Y (m N)</th></tr></thead><tbody>
-    ${rings.map((r, i) => `${rings.length > 1 ? `<tr class="xy-poly"><td colspan="3">Polygone ${i + 1} · ${fmtM(ringArea(r.map(p => p.ll)))} m²</td></tr>` : ''}
-      ${r.map(p => `<tr><td>B${++k}</td><td>${fmtXY(p.xy[0])}</td><td>${fmtXY(p.xy[1])}</td></tr>`).join('')}`).join('')}
+  return `<details class="site-xy"${open ? ' open' : ''}><summary>${title}</summary>
+    <table><thead><tr><th>${pre === 'B' ? 'Borne' : 'Coin'}</th><th>X (m E)</th><th>Y (m N)</th></tr></thead><tbody>
+    ${rings.map((r, i) => `${rings.length > 1 ? `<tr class="xy-poly"><td colspan="3">${word} ${i + 1} · ${fmtM(ringArea(r.map(p => p.ll)))} m²</td></tr>` : ''}
+      ${r.map(p => `<tr><td>${pre}${++k}</td><td>${fmtXY(p.xy[0])}</td><td>${fmtXY(p.xy[1])}</td></tr>`).join('')}`).join('')}
     </tbody></table>
     <div class="xy-centre">Centre : X ${fmtXY(cx)} m E · Y ${fmtXY(cy)} m N</div></details>`;
 }
@@ -1417,19 +1584,132 @@ function siteHTML(a, area, rings) {
 }
 
 DOS.plot = L.featureGroup();
-function drawDossierPlot(rings, popup) {
+// The corner points and their numbers (B1…, E1…) can be hidden to see the polygons well (choice remembered)
+DOS.pts = (() => { try { return localStorage.getItem('mbani-pts') === '1'; } catch (e) { return false; } })();
+DOS.ptsCtl = L.control({ position: 'topright' });
+DOS.ptsCtl.onAdd = () => { const d = L.DomUtil.create('div', 'pts-toggle'); L.DomEvent.disableClickPropagation(d); return d; };
+function ptsToggleUI() {
+  const d = DOS.ptsCtl.getContainer && DOS.ptsCtl.getContainer(); if (!d) return;
+  d.innerHTML = `<button type="button" onclick="togglePlotPoints()" title="Afficher ou masquer les bornes B1… et les coins E1…">${DOS.pts ? '🙈 Masquer les points' : '📍 Afficher les points'}</button>`;
+}
+function togglePlotPoints() {
+  DOS.pts = !DOS.pts; try { localStorage.setItem('mbani-pts', DOS.pts ? '1' : '0'); } catch (e) {}
+  if (DOS.last) drawDossierPlot(...DOS.last);
+  ptsToggleUI();
+}
+map.on('layerremove', (e) => { if (e.layer === DOS.plot && DOS.ptsCtl._map) DOS.ptsCtl.remove(); });
+function drawDossierPlot(rings, popup, bRings = []) {
+  DOS.last = [rings, popup, bRings];
+  if (!DOS.ptsCtl._map) { DOS.ptsCtl.addTo(map); }
+  ptsToggleUI();
   DOS.plot.clearLayers();
   let k = 0;
   rings.forEach(r => {
     const ll = r.map(p => [p.ll[1], p.ll[0]]);
-    L.polygon(ll, { color: '#f59e0b', weight: 3, fillColor: '#fde047', fillOpacity: .25 }).bindPopup(popup, { maxWidth: 340 }).addTo(DOS.plot);
+    L.polygon(ll, { color: '#f59e0b', weight: 3, fillColor: '#fde047', fillOpacity: .18, kind: 'parcel' }).bindPopup(popup, { maxWidth: 340 }).addTo(DOS.plot);
     r.forEach((p, i) => { const name = 'B' + (++k);
+      if (!DOS.pts) return;
       L.circleMarker(ll[i], { radius: 5, color: '#fff', weight: 2, fillColor: '#b45309', fillOpacity: 1 })
         .bindTooltip(name, { permanent: true, direction: 'top', className: 'borne-tip', offset: [0, -4] })
         .bindPopup(`<b>Borne ${name}</b><br>X : ${fmtXY(p.xy[0])} m E<br>Y : ${fmtXY(p.xy[1])} m N<br><small>UTM 32N (EPSG:32632)</small>`)
         .addTo(DOS.plot); });
   });
+  // building(s): solid red, corners E1, E2… (emprise), drawn over the plot
+  let e = 0;
+  const many = bRings.flat().length > 24;            // many corners: labels only on hover, to keep the map readable
+  bRings.forEach((r, i) => {
+    const ll = r.map(p => [p.ll[1], p.ll[0]]);
+    L.polygon(ll, { color: '#991b1b', weight: 2, fillColor: '#ef4444', fillOpacity: .55, kind: 'bld' })
+      .bindPopup(`<b>🏠 Bâtiment ${bRings.length > 1 ? i + 1 : ''}</b><br>Emprise au sol : ${fmtM(ringArea(r.map(p => p.ll)))} m²<br>${r.length} coins`).addTo(DOS.plot);
+    r.forEach((p, j) => { const name = 'E' + (++e);
+      if (!DOS.pts) return;
+      L.circleMarker(ll[j], { radius: 4, color: '#fff', weight: 1.5, fillColor: '#991b1b', fillOpacity: 1 })
+        .bindTooltip(name, { permanent: !many, direction: 'bottom', className: 'borne-tip bld-tip', offset: [0, 4] })
+        .bindPopup(`<b>Coin du bâtiment ${name}</b><br>X : ${fmtXY(p.xy[0])} m E<br>Y : ${fmtXY(p.xy[1])} m N<br><small>UTM 32N (EPSG:32632)</small>`)
+        .addTo(DOS.plot); });
+  });
   if (!map.hasLayer(DOS.plot)) DOS.plot.addTo(map);
+}
+// ---- building checks against the plot: built area, CES, inside the plot, distance to the plot limits ----
+function inRingLL(pt, ring) {
+  let ins = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i], [xj, yj] = ring[j];
+    if ((yi > pt[1]) !== (yj > pt[1]) && pt[0] < (xj - xi) * (pt[1] - yi) / (yj - yi) + xi) ins = !ins;
+  }
+  return ins;
+}
+function segDistXY(p, a, b) {
+  const dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy;
+  const t = L2 ? Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / L2)) : 0;
+  return Math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy);
+}
+const edgesXY = (r) => r.map((p, i) => [p.xy, r[(i + 1) % r.length].xy]);
+function cesMax(v) {
+  const n = parseFloat(String(v ?? '').replace(',', '.'));
+  return Number.isFinite(n) && n > 0 ? (n <= 1 ? n * 100 : n) : null;
+}
+// Height of the building asked (field "Hauteur", or 3 m per level of "Niveaux") against the H max of the zone
+function dosHeightHTML(zone, ok) {
+  const hv = $('df-hauteur_m') ? $('df-hauteur_m').value : DOS.cur && DOS.cur.hauteur_m, nv = $('df-nombre_niveaux') ? $('df-nombre_niveaux').value : DOS.cur && DOS.cur.nombre_niveaux;
+  const given = parseFloat(String(hv || '').replace(',', '.'));
+  const raw = String(nv || ''), lv = raw ? Math.max(1, parseInt((raw.match(/\d+/) || ['1'])[0], 10) + (/^\s*(g|r|rdc)\s*\+/i.test(raw) ? 1 : 0)) : 0;
+  const h = given > 0 ? given : lv ? lv * 3 : null;
+  if (!h) return '<div class="doc-muted">📏 Hauteur : renseignez « Niveaux » ou « Hauteur du bâtiment » (case Projet) pour la vue 3D et le contrôle de la hauteur.</div>';
+  const nums = String((zone && zone.hauteur_max) || '').match(/\d+(?:[.,]\d+)?/g), hmax = nums ? Math.max(...nums.map(x => +x.replace(',', '.'))) : null;
+  return `<div><b>📏 Hauteur :</b> ${fmtM(h)} m ${given > 0 ? '' : `<small>(${lv} niveau${lv > 1 ? 'x' : ''} × 3 m)</small>`}${hmax ? ` · H max de la zone ${esc(zone.hauteur_max)} m — ${ok(h <= hmax, h <= hmax ? 'respectée' : 'dépassée')}` : ''}</div>`;
+}
+// ---- magnet: corners of the building brought onto the parcel limits (UTM metres) ----
+const inRingXY = (p, ring) => inRingLL(p, ring);
+function projSeg(p, a, b) {
+  const dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy || 1;
+  const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / L2)), q = [a[0] + t * dx, a[1] + t * dy];
+  return { q, d: Math.hypot(p[0] - q[0], p[1] - q[1]) };
+}
+// best place for a corner: on a borne if very close, on a limit if close or OUTSIDE the parcel, else where clicked
+function snapCorner(u, parcel, tol) {
+  let bestB = null, bestE = null;
+  parcel.forEach(r => r.forEach((a, i) => {
+    const db = Math.hypot(u[0] - a[0], u[1] - a[1]); if (!bestB || db < bestB.d) bestB = { q: a.slice(), d: db };
+    const pr = projSeg(u, a, r[(i + 1) % r.length]); if (!bestE || pr.d < bestE.d) bestE = pr;
+  }));
+  if (!bestB) return { q: u, how: '' };
+  const inside = parcel.some(r => inRingXY(u, r));
+  if (bestB.d <= tol) return { q: bestB.q, how: 'borne' };
+  if (!inside) return { q: bestE.q, how: 'limite' };
+  if (bestE.d <= tol) return { q: bestE.q, how: 'limite' };
+  return { q: u, how: '' };
+}
+function dosSnapInside() {
+  const P = parseBornes($('df-coords').value).rings.map(r => r.map(p => p.xy));
+  const B = parseBornes($('df-bati').value).rings;
+  if (!P.length || !B.length) return;
+  let n = 0;
+  const txt = B.map(r => r.map(p => { let q = p.xy; if (!P.some(pr => inRingXY(q, pr))) { q = snapCorner(q, P, 0).q; n++; } return `${q[0].toFixed(2)}  ${q[1].toFixed(2)}`; }).join('\n')).join('\n\n');
+  $('df-bati').value = txt;
+  traceDossierPlot(true);
+}
+function bldHTML(rings, bRings, zone) {
+  if (!bRings.length) return `<div class="doc-muted" style="margin-top:6px">🏠 Bâtiment : coins non saisis (facultatif) — sans eux, le permis n'aura que la parcelle.</div>`;
+  const pArea = rings.reduce((t, r) => t + ringArea(r.map(p => p.ll)), 0);
+  const bAreas = bRings.map(r => ringArea(r.map(p => p.ll))), total = bAreas.reduce((t, x) => t + x, 0);
+  const ces = pArea ? 100 * total / pArea : null, max = cesMax(zone && zone.ces);
+  const out = bRings.flat().filter(p => !rings.some(r => inRingLL(p.ll, r.map(q => q.ll))));
+  let recul = Infinity;
+  if (!out.length) {
+    const pe = rings.flatMap(edgesXY), be = bRings.flatMap(edgesXY);
+    bRings.flat().forEach(p => pe.forEach(([a, b]) => { recul = Math.min(recul, segDistXY(p.xy, a, b)); }));
+    rings.flat().forEach(p => be.forEach(([a, b]) => { recul = Math.min(recul, segDistXY(p.xy, a, b)); }));
+  }
+  const ok = (good, txt) => `<span style="color:${good ? '#15803d' : '#b91c1c'};font-weight:700">${good ? '✔' : '⚠️'} ${txt}</span>`;
+  return `<div class="bld-box">
+    <div><b>🏠 Bâtiment${bRings.length > 1 ? 's' : ''} :</b> ${bRings.length > 1 ? bRings.length + ' bâtiments · ' : ''}emprise au sol <b>${fmtM(total)} m²</b>${bRings.length > 1 ? ` <small>(${bAreas.map(fmtM).join(' + ')})</small>` : ''}</div>
+    ${ces !== null ? `<div><b>CES (emprise ÷ parcelle) :</b> ${ces.toFixed(1).replace('.', ',')} %${max ? ` · maximum de la zone ${max} % — ${ok(ces <= max, ces <= max ? 'respecté' : 'dépassé')}` : ''}</div>` : ''}
+    <div>${out.length ? ok(false, `${out.length} coin(s) du bâtiment hors de la parcelle (${out.slice(0, 4).map(p => 'E' + (bRings.flat().indexOf(p) + 1)).join(', ')})`) + ` <button type="button" class="btn-details" style="margin-top:4px" onclick="dosSnapInside()" title="Chaque coin hors de la parcelle est placé sur la limite la plus proche">🧲 Ramener ces coins sur la limite de la parcelle</button>` : ok(true, 'Le bâtiment est entièrement dans la parcelle')}</div>
+    ${Number.isFinite(recul) ? `<div><b>Distance minimale aux limites de la parcelle :</b> ${fmtM(recul)} m</div>` : ''}
+    ${dosHeightHTML(zone, ok)}
+    ${utmTableHTML(bRings, '🏠 Coins du bâtiment · UTM 32N (EPSG:32632)', 'E', 'Bâtiment', false)}
+  </div>`;
 }
 // Hide the file window and fly to the plot; a button brings the form back
 function goToDossierPlot() {
@@ -1442,8 +1722,8 @@ function goToDossierPlot() {
     back.onclick = backToDossier;
     document.body.appendChild(back);
   }
-  map.fitBounds(DOS.plot.getBounds(), { padding: [60, 60], maxZoom: 19 });
-  setTimeout(() => { const pg = DOS.plot.getLayers().find(l => l instanceof L.Polygon); if (pg) pg.openPopup(); }, 450);
+  map.fitBounds(DOS.plot.getBounds(), { padding: [60, 60], maxZoom: 20 });
+  setTimeout(() => { const pg = DOS.plot.getLayers().find(l => l instanceof L.Polygon && l.options.kind !== 'bld'); if (pg) pg.openPopup(); }, 450);
 }
 function backToDossier() {
   const b = $('dos-back'); if (b) b.remove();
@@ -1453,11 +1733,417 @@ function backToDossier() {
 function setPlotPopup(html) {
   const pop = `<div class="site-pop"><b>Parcelle du dossier ${esc(DOS.cur.numero_dossier || '(nouveau)')}</b>${html.replace(/<div class="doc-muted">.*?<\/div>/, '')}
     <a href="#" onclick="backToDossier(); return false;">↩ Retour au dossier</a></div>`;
-  DOS.plot.getLayers().filter(l => l instanceof L.Polygon).forEach(pg => pg.setPopupContent(pop));
+  DOS.plot.getLayers().filter(l => l instanceof L.Polygon && l.options.kind !== 'bld').forEach(pg => pg.setPopupContent(pop));
 }
 
 // Reads the bornes, draws the plot, fills the location fields and analyses the site.
 // go = also fly to the site on the map; view = read-only (stored plot). Returns true when the bornes are valid.
+// ---- Building corners computed from the parcel and the dimensions of the site plan (plan de masse) ----
+// The plan rarely gives the coordinates of the building, but it always gives distances to the limits.
+// Two ways, both in UTM 32N metres, from the corners typed in the parcel box:
+//  • "Retraits": for each side of the parcel, the distance between that limit and the building
+//    (0 = the building is on the limit). The building is the parcel shrunk by these distances.
+//  • "Rectangle": a rectangular building placed along one side: distance from the first corner of
+//    that side, distance from the side, length along the side and depth.
+const BH = { mode: 'retraits', ring: 0 };
+function bhParcel() {
+  const { rings, bad } = parseBornes($('df-coords') ? $('df-coords').value : '');
+  if (bad.length || !rings.length || rings.some(r => r.length < 3)) return null;
+  return rings.map(r => {
+    const pts = r.map(p => p.xy);
+    let a2 = 0; pts.forEach((p, i) => { const q = pts[(i + 1) % pts.length]; a2 += p[0] * q[1] - q[0] * p[1]; });
+    return { pts, ccw: a2 > 0 };
+  });
+}
+const bhNum = (id) => { const el = $(id); if (!el) return NaN; const v = String(el.value).trim().replace(',', '.'); return v === '' ? NaN : +v; };
+// unit vector along side i and inward unit normal
+function bhSide(P, i) {
+  const a = P.pts[i], b = P.pts[(i + 1) % P.pts.length], dx = b[0] - a[0], dy = b[1] - a[1], L = Math.hypot(dx, dy) || 1;
+  const u = [dx / L, dy / L], n = P.ccw ? [-u[1], u[0]] : [u[1], -u[0]];
+  return { a, b, u, n, L };
+}
+function bhOpen() {
+  const box = $('bh-box'); if (!box) return;
+  if (box.classList.contains('open')) { box.classList.remove('open'); box.innerHTML = ''; return; }
+  box.classList.add('open'); bhRender();
+}
+function bhRender() {
+  const box = $('bh-box'); if (!box) return;
+  const R = bhParcel();
+  if (!R) { box.innerHTML = `<div class="bh-note">Entrez d'abord les bornes de la parcelle (au moins 3), puis rouvrez cet outil.</div>`; return; }
+  if (BH.ring >= R.length) BH.ring = 0;
+  const P = R[BH.ring], n = P.pts.length, lab = (i) => `B${i + 1}–B${(i + 1) % n + 1}`;
+  const sides = P.pts.map((_, i) => bhSide(P, i));
+  const tabs = `<div class="bh-tabs"><button type="button" class="${BH.mode === 'retraits' ? 'on' : ''}" onclick="BH.mode='retraits';bhRender()">Retraits depuis les limites</button><button type="button" class="${BH.mode === 'rect' ? 'on' : ''}" onclick="BH.mode='rect';bhRender()">Rectangle le long d'un côté</button></div>`;
+  const pick = R.length > 1 ? `<label class="bh-line">Polygone <select onchange="BH.ring=+this.value;bhRender()">${R.map((_, i) => `<option value="${i}"${i === BH.ring ? ' selected' : ''}>${i + 1}</option>`).join('')}</select></label>` : '';
+  let body;
+  if (BH.mode === 'retraits') {
+    body = `<div class="bh-note">Pour chaque côté de la parcelle, la distance entre la limite et le bâtiment, lue sur le plan de masse (0 = bâtiment sur la limite, ex. 5,00 côté route). Les longueurs aident à reconnaître les côtés du plan.</div>
+      <table class="bh-tab"><thead><tr><th>Côté</th><th>Longueur</th><th>Retrait (m)</th></tr></thead><tbody>
+      ${sides.map((sd, i) => `<tr><td>${lab(i)}</td><td>${fmtM(sd.L.toFixed(2))} m</td><td><input id="bh-r${i}" inputmode="decimal" placeholder="0"></td></tr>`).join('')}</tbody></table>`;
+  } else {
+    body = `<div class="bh-note">Bâtiment rectangulaire parallèle à un côté de la parcelle. Les distances se lisent sur le plan de masse.</div>
+      <label class="bh-line">Côté de référence <select id="bh-side">${sides.map((sd, i) => `<option value="${i}">${lab(i)} (${fmtM(sd.L.toFixed(2))} m)</option>`).join('')}</select></label>
+      <div class="bh-grid">
+        <label>Depuis la borne de départ, le long du côté (m)<input id="bh-a" inputmode="decimal" placeholder="ex. 2,50"></label>
+        <label>Distance du côté vers l'intérieur (m)<input id="bh-b" inputmode="decimal" placeholder="ex. 5,00"></label>
+        <label>Longueur du bâtiment le long du côté (m)<input id="bh-l" inputmode="decimal" placeholder="ex. 14,00"></label>
+        <label>Profondeur du bâtiment (m)<input id="bh-w" inputmode="decimal" placeholder="ex. 10,00"></label>
+      </div>`;
+  }
+  box.innerHTML = `${tabs}${pick}${body}
+    <label class="bh-line"><input type="checkbox" id="bh-add"> Ajouter comme un autre bâtiment (sinon : remplace les coins actuels)</label>
+    <div class="bh-actions"><button type="button" class="btn-details dos-trace" onclick="bhCompute()">✅ Calculer les coins</button><button type="button" class="btn-details" onclick="bhOpen()">Fermer</button></div>
+    <div id="bh-out" class="bh-note"></div>`;
+}
+// Sutherland–Hodgman: keeps the part of the polygon on the inner side of a line (n·(q − a) ≥ d)
+function bhClip(poly, a, n, d) {
+  const f = (q) => n[0] * (q[0] - a[0]) + n[1] * (q[1] - a[1]) - d, out = [];
+  poly.forEach((p, i) => {
+    const q = poly[(i + 1) % poly.length], fp = f(p), fq = f(q);
+    if (fp >= 0) out.push(p);
+    if ((fp >= 0) !== (fq >= 0)) { const t = fp / (fp - fq); out.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]); }
+  });
+  return out;
+}
+function bhCompute() {
+  const out = $('bh-out'), R = bhParcel();
+  if (!R) return out.innerHTML = '<span style="color:#b91c1c">Bornes de la parcelle illisibles.</span>';
+  const P = R[BH.ring] || R[0], n = P.pts.length;
+  let corners;
+  if (BH.mode === 'retraits') {
+    corners = P.pts.slice();
+    for (let i = 0; i < n; i++) {
+      const d = bhNum('bh-r' + i);
+      if (Number.isFinite(d) && d < 0) return out.innerHTML = '<span style="color:#b91c1c">Un retrait ne peut pas être négatif.</span>';
+      if (!(d > 0)) continue;
+      const sd = bhSide(P, i);
+      corners = bhClip(corners, sd.a, sd.n, d);
+      if (corners.length < 3) return out.innerHTML = '<span style="color:#b91c1c">Les retraits sont plus grands que la parcelle : vérifiez les valeurs.</span>';
+    }
+    // drop corners that are (almost) the same point
+    corners = corners.filter((p, i) => { const q = corners[(i + 1) % corners.length]; return Math.hypot(p[0] - q[0], p[1] - q[1]) > 0.01; });
+  } else {
+    const i = +($('bh-side') || {}).value || 0, sd = bhSide(P, i);
+    const a = bhNum('bh-a'), b = bhNum('bh-b'), L = bhNum('bh-l'), W = bhNum('bh-w');
+    if (![a, b, L, W].every(Number.isFinite) || L <= 0 || W <= 0) return out.innerHTML = '<span style="color:#b91c1c">Remplissez les 4 distances (longueur et profondeur supérieures à 0).</span>';
+    const at = (s, t) => [sd.a[0] + sd.u[0] * s + sd.n[0] * t, sd.a[1] + sd.u[1] * s + sd.n[1] * t];
+    corners = [at(a, b), at(a + L, b), at(a + L, b + W), at(a, b + W)];
+  }
+  if (corners.length < 3) return out.innerHTML = '<span style="color:#b91c1c">Impossible de former le bâtiment avec ces valeurs.</span>';
+  const txt = corners.map(p => `${p[0].toFixed(2)}  ${p[1].toFixed(2)}`).join('\n');
+  const ta = $('df-bati'); if (!ta) return;
+  ta.value = $('bh-add') && $('bh-add').checked && ta.value.trim() ? ta.value.trim() + '\n\n' + txt : txt;
+  let a2 = 0; corners.forEach((p, k) => { const q = corners[(k + 1) % corners.length]; a2 += p[0] * q[1] - q[0] * p[1]; });
+  out.innerHTML = `✅ ${corners.length} coins écrits dans la case du bâtiment · emprise ${fmtM(Math.abs(a2 / 2).toFixed(2))} m². Le tracé et l'analyse sont mis à jour.`;
+  traceDossierPlot(true);
+}
+// ---- Building corners read on the SCANNED site plan, georeferenced with the parcel bornes ----
+// 1. open the scan (photo, image or PDF) of the plan de masse / plan de situation;
+// 2. click on the bornes B1, B2… of the parcel on the scan (their coordinates are already typed):
+//    the scan is then "georeferenced" (affine transform, or projective for a tilted phone photo);
+// 3. click on the corners of the building: their UTM 32N coordinates are computed at once and written
+//    in the building box. The error on the bornes (in metres) tells how good the fit is.
+const SC = { magnet: true, hover: null, img: null, w: 0, h: 0, s: 1, ox: 0, oy: 0, bornes: [], clicks: [], ctl: [], bld: [[]], step: 1, T: null, inv: null, ptr: new Map(), moved: false };
+function scParcelBornes() {
+  const { rings, bad } = parseBornes($('df-coords') ? $('df-coords').value : '');
+  if (bad.length || !rings.length) return null;
+  return rings.flatMap((r, i) => r.map((p, j) => ({ lab: (rings.length > 1 ? `P${i + 1}-` : '') + 'B' + (j + 1), xy: p.xy })));
+}
+function scOpen() {
+  const B = scParcelBornes();
+  if (!B || B.length < 3) { const o = $('bh-box'); if (o) { o.classList.add('open'); o.innerHTML = '<div class="bh-note" style="color:#b91c1c">Entrez d\'abord les bornes de la parcelle (au moins 3), dans l\'ordre du plan.</div>'; } return; }
+  Object.assign(SC, { bornes: B, clicks: [], ctl: [], bld: [[]], step: 1, k: 0, T: null, inv: null, fixed: '' });
+  let m = $('sc-modal');
+  if (!m) {
+    m = document.createElement('div'); m.id = 'sc-modal';
+    m.innerHTML = `<div class="sc-top"><b>📷 Plan scanné → coins du bâtiment</b>
+        <label class="sc-file">📂 Ouvrir le scan<input type="file" accept="image/*,application/pdf" onchange="scLoad(this.files[0])"></label>
+        <span class="sc-zoom"><button type="button" onclick="scZoom(1.4)">＋</button><button type="button" onclick="scZoom(1/1.4)">－</button><button type="button" onclick="scFit()">Ajuster</button><button type="button" onclick="scRotate()" title="Tourner le scan de 90°">⟳</button></span>
+        <button type="button" class="sc-close" onclick="scClose()">✕</button></div>
+      <div class="sc-help" id="sc-help"></div>
+      <div class="sc-wrap" id="sc-wrap"><canvas id="sc-cv"></canvas></div>
+      <div class="sc-bar" id="sc-bar"></div>`;
+    document.body.appendChild(m);
+    const cv = $('sc-cv');
+    cv.addEventListener('pointerdown', scDown); cv.addEventListener('pointermove', scMove);
+    cv.addEventListener('pointerup', scUp); cv.addEventListener('pointercancel', (e) => SC.ptr.delete(e.pointerId));
+    // smooth zoom: proportional to the wheel / touchpad movement
+    cv.addEventListener('wheel', (e) => { e.preventDefault(); const dy = e.deltaMode === 1 ? e.deltaY * 30 : e.deltaY; scZoom(Math.exp(-Math.max(-300, Math.min(300, dy)) * 0.0018), e.offsetX, e.offsetY); }, { passive: false });
+    cv.addEventListener('pointerleave', () => { SC.hover = null; scDraw(); });
+    window.addEventListener('resize', () => { if ($('sc-modal') && $('sc-modal').classList.contains('open')) scDraw(); });
+  }
+  m.classList.add('open');
+  scUI(); scDraw();
+}
+function scClose() { const m = $('sc-modal'); if (m) m.classList.remove('open'); }
+async function scLoad(f) {
+  if (!f) return;
+  SC.file = f;
+  setHTML('sc-help', '⏳ Ouverture du scan…');
+  try {
+    let src;
+    if (/pdf$/i.test(f.type) || /\.pdf$/i.test(f.name)) {
+      if (!window.pdfjsLib) await new Promise((ok, ko) => { const s = document.createElement('script'); s.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js'; s.onload = ok; s.onerror = () => ko(new Error('lecteur PDF non chargé (connexion ?)')); document.head.appendChild(s); });
+      pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+      const pdf = await pdfjsLib.getDocument({ data: await f.arrayBuffer() }).promise, pg = await pdf.getPage(1);
+      const vp = pg.getViewport({ scale: Math.min(4, 4000 / Math.max(pg.view[2], pg.view[3])) });
+      src = document.createElement('canvas'); src.width = vp.width; src.height = vp.height;
+      await pg.render({ canvasContext: src.getContext('2d'), viewport: vp }).promise;
+    } else {
+      src = await new Promise((ok, ko) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => ko(new Error('image illisible')); i.src = URL.createObjectURL(f); });
+    }
+    SC.img = src; SC.w = src.width || src.naturalWidth; SC.h = src.height || src.naturalHeight;
+    Object.assign(SC, { clicks: [], ctl: [], bld: [[]], step: 1, k: 0, T: null, inv: null, fixed: '' });
+    scFit(); scUI();
+  } catch (e) { setHTML('sc-help', '❌ ' + esc(e.message)); }
+}
+function scRotate() {
+  if (!SC.img) return;
+  const c = document.createElement('canvas'); c.width = SC.h; c.height = SC.w;
+  const g = c.getContext('2d'); g.translate(SC.h, 0); g.rotate(Math.PI / 2); g.drawImage(SC.img, 0, 0);
+  // points already clicked turn with the scan
+  const rot = (p) => [SC.h - p[1], p[0]];
+  SC.clicks.forEach(c => { c.px = rot(c.px); }); SC.bld = SC.bld.map(r => r.map(p => { const q = rot(p); if (p.u) { q.u = p.u; q.how = p.how; } return q; }));
+  SC.img = c; [SC.w, SC.h] = [c.width, c.height]; scSolve(); scFit();
+}
+function scFit() {
+  const wr = $('sc-wrap'), cv = $('sc-cv'); if (!wr) return;
+  cv.width = wr.clientWidth; cv.height = wr.clientHeight;
+  if (SC.img) { SC.s = Math.min(cv.width / SC.w, cv.height / SC.h) * 0.95; SC.ox = (cv.width - SC.w * SC.s) / 2; SC.oy = (cv.height - SC.h * SC.s) / 2; }
+  scDraw();
+}
+function scZoom(f, x, y) {
+  const cv = $('sc-cv'); if (!cv || !SC.img) return;
+  x = x ?? cv.width / 2; y = y ?? cv.height / 2;
+  const s2 = Math.min(Math.max(SC.s * f, 0.02), 40);
+  SC.ox = x - (x - SC.ox) * s2 / SC.s; SC.oy = y - (y - SC.oy) * s2 / SC.s; SC.s = s2; scDraw();
+}
+// mouse / finger: a short tap places a point, a drag moves the scan, two fingers zoom
+function scDown(e) { e.target.setPointerCapture(e.pointerId); SC.ptr.set(e.pointerId, { x: e.offsetX, y: e.offsetY, x0: e.offsetX, y0: e.offsetY }); SC.moved = false; if (SC.ptr.size === 2) SC.pinch = null; }
+function scMove(e) {
+  const p = SC.ptr.get(e.pointerId);
+  if (!p) { if (SC.step === 2 && SC.T && e.pointerType === 'mouse') { SC.hover = [(e.offsetX - SC.ox) / SC.s, (e.offsetY - SC.oy) / SC.s]; scDraw(); } return; }
+  if (SC.ptr.size === 2) {
+    const [a, b] = [...SC.ptr.values()]; p.x = e.offsetX; p.y = e.offsetY;
+    const d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (SC.pinch) scZoom(d / SC.pinch, (a.x + b.x) / 2, (a.y + b.y) / 2);
+    SC.pinch = d; SC.moved = true; return;
+  }
+  const dx = e.offsetX - p.x, dy = e.offsetY - p.y; p.x = e.offsetX; p.y = e.offsetY;
+  if (Math.hypot(e.offsetX - p.x0, e.offsetY - p.y0) > 6) SC.moved = true;
+  if (SC.moved) { SC.ox += dx; SC.oy += dy; scDraw(); }
+}
+function scUp(e) {
+  const p = SC.ptr.get(e.pointerId); SC.ptr.delete(e.pointerId);
+  if (!p || SC.moved || !SC.img || SC.ptr.size) return;
+  const px = [(e.offsetX - SC.ox) / SC.s, (e.offsetY - SC.oy) / SC.s];
+  if (px[0] < 0 || px[1] < 0 || px[0] > SC.w || px[1] > SC.h) return;
+  if (SC.step === 1) {
+    if (SC.k >= SC.bornes.length) return;
+    SC.clicks.push({ px, j: SC.k }); scNext(); scSolve();
+    if (SC.k >= SC.bornes.length && SC.T && SC.T.rms < 1.5) SC.step = 2;
+  } else SC.bld[SC.bld.length - 1].push(scSnapPx(px));
+  scUI(); scDraw();
+}
+function scNext() { const done = new Set(SC.clicks.map(c => c.j)); SC.k = SC.bornes.findIndex((b, i) => i > SC.k && !done.has(i)); if (SC.k < 0) SC.k = SC.bornes.length; }
+function scSkip() { scNext(); if (SC.k >= SC.bornes.length && SC.T && SC.T.rms < 1.5) SC.step = 2; scUI(); scDraw(); }
+function scUndo() {
+  if (SC.step === 2) {
+    const r = SC.bld[SC.bld.length - 1];
+    if (r.length) r.pop(); else if (SC.bld.length > 1) SC.bld.pop(); else SC.step = 1;
+  } else {
+    const c = SC.clicks.pop(); if (c) SC.k = c.j; scSolve();
+  }
+  scUI(); scDraw();
+}
+// ---- the transform image (pixels) -> UTM 32N, least squares ----
+function scLsq(A, b) {   // normal equations + Gauss elimination
+  const n = A[0].length, M = Array.from({ length: n }, () => new Array(n + 1).fill(0));
+  A.forEach((row, r) => { for (let i = 0; i < n; i++) { for (let j = 0; j < n; j++) M[i][j] += row[i] * row[j]; M[i][n] += row[i] * b[r]; } });
+  for (let c = 0; c < n; c++) {
+    let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    if (Math.abs(M[p][c]) < 1e-12) return null;
+    [M[c], M[p]] = [M[p], M[c]];
+    for (let r = 0; r < n; r++) if (r !== c) { const f = M[r][c] / M[c][c]; for (let j = c; j <= n; j++) M[r][j] -= f * M[c][j]; }
+  }
+  return M.map((r, i) => r[n] / r[i]);
+}
+function scFitT(pts, proj) {
+  // normalised coordinates for a stable solution
+  const mean = (a, k) => a.reduce((t, p) => t + p[k], 0) / a.length;
+  const P = pts.map(p => p.px), Q = pts.map(p => p.xy);
+  const pc = [mean(P, 0), mean(P, 1)], qc = [mean(Q, 0), mean(Q, 1)];
+  const ps = Math.max(...P.map(p => Math.hypot(p[0] - pc[0], p[1] - pc[1]))) || 1, qs = Math.max(...Q.map(q => Math.hypot(q[0] - qc[0], q[1] - qc[1]))) || 1;
+  const u = P.map(p => [(p[0] - pc[0]) / ps, (p[1] - pc[1]) / ps]), v = Q.map(q => [(q[0] - qc[0]) / qs, (q[1] - qc[1]) / qs]);
+  let f;
+  if (!proj) {
+    const A = [], b = []; u.forEach((p, i) => { A.push([p[0], p[1], 1, 0, 0, 0]); b.push(v[i][0]); A.push([0, 0, 0, p[0], p[1], 1]); b.push(v[i][1]); });
+    const h = scLsq(A, b); if (!h) return null;
+    f = (x, y) => [h[0] * x + h[1] * y + h[2], h[3] * x + h[4] * y + h[5]];
+  } else {
+    const A = [], b = []; u.forEach((p, i) => { const [X, Y] = v[i];
+      A.push([p[0], p[1], 1, 0, 0, 0, -p[0] * X, -p[1] * X]); b.push(X);
+      A.push([0, 0, 0, p[0], p[1], 1, -p[0] * Y, -p[1] * Y]); b.push(Y); });
+    const h = scLsq(A, b); if (!h) return null;
+    f = (x, y) => { const w = h[6] * x + h[7] * y + 1; return [(h[0] * x + h[1] * y + h[2]) / w, (h[3] * x + h[4] * y + h[5]) / w]; };
+  }
+  const T = (px) => { const r = f((px[0] - pc[0]) / ps, (px[1] - pc[1]) / ps); return [r[0] * qs + qc[0], r[1] * qs + qc[1]]; };
+  const res = pts.map(p => { const q = T(p.px); return Math.hypot(q[0] - p.xy[0], q[1] - p.xy[1]); });
+  return { T, res, rms: Math.sqrt(res.reduce((t, r) => t + r * r, 0) / res.length), proj };
+}
+// Which clicked point is which borne? The bornes can be clicked in ANY order: every possible matching is
+// tried, and the one where the scan fits the coordinates best (rotation + scale, the scan being a drawing
+// at scale) is kept. This avoids the error of a borne clicked under the wrong name, which bends the building.
+function scSimRms(P, Q) {
+  // the pixel rows go down and the Y (north) goes up: a true scan is always 'mirrored' in this sense
+  const best = [true].map(mirror => {
+    const A = [], b = [];
+    P.forEach((p, i) => {
+      if (!mirror) { A.push([p[0], -p[1], 1, 0]); A.push([p[1], p[0], 0, 1]); }
+      else { A.push([p[0], p[1], 1, 0]); A.push([-p[1], p[0], 0, 1]); }
+      b.push(Q[i][0]); b.push(Q[i][1]);
+    });
+    const h = scLsq(A, b); if (!h) return Infinity;
+    let e = 0; A.forEach((r, k) => { const v = r[0] * h[0] + r[1] * h[1] + r[2] * h[2] + r[3] * h[3] - b[k]; e += v * v; });
+    return Math.sqrt(e / P.length);
+  });
+  return Math.min(...best);
+}
+function scMatch() {
+  const C = SC.clicks.map(c => c.px), B = SC.bornes, n = C.length;
+  // pixel and metre coordinates centred (stable numbers)
+  const cx = C.reduce((t, p) => t + p[0], 0) / n, cy = C.reduce((t, p) => t + p[1], 0) / n;
+  const P = C.map(p => [p[0] - cx, p[1] - cy]);
+  const bx = B.reduce((t, p) => t + p.xy[0], 0) / B.length, by = B.reduce((t, p) => t + p.xy[1], 0) / B.length;
+  const Qall = B.map(p => [p.xy[0] - bx, p.xy[1] - by]);
+  let best = null, second = Infinity, tried = 0;
+  const used = new Array(B.length).fill(false), pick = [];
+  const go = () => {
+    if (tried > 60000) return;
+    if (pick.length === n) {
+      tried++;
+      const r = scSimRms(P, pick.map(j => Qall[j]));
+      if (!best || r < best.r) { if (best) second = Math.min(second, best.r); best = { r, pick: pick.slice() }; }
+      else second = Math.min(second, r);
+      return;
+    }
+    for (let j = 0; j < B.length; j++) if (!used[j]) { used[j] = true; pick.push(j); go(); pick.pop(); used[j] = false; }
+  };
+  go();
+  return best && { ...best, second };
+}
+function scSolve() {
+  SC.T = null; SC.inv = null; SC.ctl = []; SC.amb = false; SC.fixed = '';
+  if (SC.clicks.length < 3) return;
+  // the bornes as the user named them; if another matching fits far better, a borne was clicked under
+  // the wrong name: the better matching is used and the user is told
+  const C = SC.clicks.map(c => c.px), cx = C.reduce((t, p) => t + p[0], 0) / C.length, cy = C.reduce((t, p) => t + p[1], 0) / C.length;
+  const bx = SC.bornes.reduce((t, p) => t + p.xy[0], 0) / SC.bornes.length, by = SC.bornes.reduce((t, p) => t + p.xy[1], 0) / SC.bornes.length;
+  const user = SC.clicks.map(c => c.j);
+  const rUser = scSimRms(C.map(p => [p[0] - cx, p[1] - cy]), user.map(j => [SC.bornes[j].xy[0] - bx, SC.bornes[j].xy[1] - by]));
+  const m = scMatch();
+  let pick = user;
+  if (m && rUser > 0.4 && m.r < rUser * 0.5) {
+    pick = m.pick;
+    SC.fixed = SC.clicks.map((c, i) => c.j !== pick[i] ? `le point cliqué comme ${SC.bornes[c.j].lab} est ${SC.bornes[pick[i]].lab}` : '').filter(Boolean).join(', ');
+  }
+  SC.ctl = SC.clicks.map((c, i) => ({ ...SC.bornes[pick[i]], px: c.px }));
+  // 3 bornes only: the check is weak -> ask for one more borne
+  SC.amb = SC.clicks.length === 3;
+  const pts = SC.ctl;
+  const aff = scFitT(pts, false);
+  let best = aff;
+  // projective (phone photo taken at an angle) only with 5 bornes or more: with 4 it always fits exactly
+  // and would hide a mistake
+  if (pts.length >= 5) { const pr = scFitT(pts, true); if (pr && aff && aff.rms > 0.3 && pr.rms < aff.rms * 0.6) best = pr; }
+  SC.T = best;
+  // reverse transform (metres -> pixels) to show where every borne should be on the scan
+  SC.inv = scFitT(pts.map(p => ({ px: p.xy, xy: p.px })), best.proj);
+}
+const scUTM = (px) => px && px.u ? px.u : SC.T ? SC.T.T(px) : null;
+// parcel of the form in UTM, and the corner clicked moved to its best place (point keeps its metres in .u)
+const scParcelXY = () => parseBornes($('df-coords') ? $('df-coords').value : '').rings.map(r => r.map(p => p.xy));
+function scSnapPx(px) {
+  if (!SC.T) return px;
+  const u = SC.T.T(px);
+  if (!SC.magnet || !SC.inv) return px;
+  const tol = Math.min(1, Math.max(0.35, 2.5 * SC.T.rms));
+  const s = snapCorner(u, scParcelXY(), tol);
+  if (!s.how) return px;
+  const out = SC.inv.T(s.q); out.u = s.q; out.how = s.how;
+  return out;
+}
+function scUI() {
+  const help = $('sc-help'), bar = $('sc-bar'); if (!help) return;
+  const n = SC.clicks.length;
+  if (!SC.img) help.innerHTML = 'Ouvrez le scan ou la photo du plan de masse (image ou PDF). Il faut voir les bornes de la parcelle et le bâtiment.';
+  else if (SC.step === 1) help.innerHTML = SC.k < SC.bornes.length
+    ? `<b>Étape 1/2 :</b> cliquez sur la borne <b class="sc-b">${SC.bornes[SC.k].lab}</b> (${SC.bornes[SC.k].xy[0].toFixed(2)} ; ${SC.bornes[SC.k].xy[1].toFixed(2)}) sur le scan — ${SC.clicks.length}/${SC.bornes.length}, au moins 4 conseillé. Cliquez le coin exact de la limite, pas l'étiquette. Si une borne est cliquée sous un mauvais nom, l'application la reconnaît et corrige.`
+    : `<b>Étape 1/2 :</b> toutes les bornes sont placées.`;
+  else help.innerHTML = `<b>Étape 2/2 :</b> cliquez sur les coins du bâtiment, dans l'ordre du contour. ${SC.bld.length > 1 ? `Bâtiment ${SC.bld.length}.` : ''} Le cercle vert montre où le coin sera placé : avec l'aimant, un coin proche d'une borne ou d'une limite (tirets bleus), ou cliqué hors de la parcelle, est posé exactement dessus. <label style="margin-left:8px;cursor:pointer"><input type="checkbox" ${SC.magnet ? 'checked' : ''} onchange="SC.magnet=this.checked;scDraw()"> 🧲 Aimant</label>`;
+  let q = '';
+  if (SC.T) {
+    const worst = Math.max(...SC.T.res), col = SC.T.rms < 0.5 ? '#15803d' : SC.T.rms < 1.5 ? '#b45309' : '#b91c1c';
+    q = `<span style="color:${col}">Calage sur ${n} bornes (${SC.ctl.map(c => c.lab).join(', ')}) : erreur moyenne ${fmtM(SC.T.rms.toFixed(2))} m (max ${fmtM(worst.toFixed(2))} m)${SC.T.proj ? ' · photo inclinée corrigée' : ''}${SC.T.rms >= 1.5 ? ' — un point ne tombe pas sur une borne : annulez-le et recliquez' : ''}${SC.amb ? ' — cliquez une 4e borne pour vérifier le calage' : ''}${SC.fixed ? ` — corrigé : ${esc(SC.fixed)}` : ''}. Les cercles bleus montrent où doivent être toutes les bornes.</span>`;
+  } else if (SC.img) q = `<span>${n}/3 bornes minimum placées</span>`;
+  const nb = SC.bld.filter(r => r.length >= 3).length;
+  bar.innerHTML = `${q}<span class="sc-btns">
+    ${SC.img && SC.step === 1 && SC.k < SC.bornes.length ? '<button type="button" onclick="scSkip()" title="Cette borne n\'est pas visible sur le scan">Passer cette borne</button>' : ''}
+    ${SC.img && SC.step === 1 && SC.T ? '<button type="button" class="sc-main" onclick="SC.step=2;scUI();scDraw()">Étape 2 : coins du bâtiment ▶</button>' : ''}
+    ${SC.step === 2 ? `<button type="button" onclick="if(SC.bld[SC.bld.length-1].length>=3){SC.bld.push([]);scUI();}">➕ Autre bâtiment</button>` : ''}
+    ${SC.img ? '<button type="button" onclick="scUndo()">↶ Annuler le dernier point</button>' : ''}
+    ${SC.step === 2 ? `<button type="button" class="sc-main" ${nb ? '' : 'disabled'} onclick="scWrite()">✅ Écrire les coordonnées (${nb} bâtiment${nb > 1 ? 's' : ''})</button>` : ''}</span>
+    ${SC.step === 2 && SC.bld.some(r => r.length) ? `<div class="sc-xy">${SC.bld.map((r, i) => r.map((p, j) => { const u = scUTM(p); return `<span>${SC.bld.length > 1 ? i + 1 + '.' : ''}C${j + 1} : ${u[0].toFixed(2)} ${u[1].toFixed(2)}</span>`; }).join('')).join('')}</div>` : ''}`;
+}
+function scDraw() {
+  const cv = $('sc-cv'), wr = $('sc-wrap'); if (!cv || !wr) return;
+  if (cv.width !== wr.clientWidth || cv.height !== wr.clientHeight) { cv.width = wr.clientWidth; cv.height = wr.clientHeight; }
+  const g = cv.getContext('2d'); g.setTransform(1, 0, 0, 1, 0, 0); g.fillStyle = '#334155'; g.fillRect(0, 0, cv.width, cv.height);
+  if (!SC.img) return;
+  g.imageSmoothingEnabled = SC.s < 2; g.drawImage(SC.img, SC.ox, SC.oy, SC.w * SC.s, SC.h * SC.s);
+  const S = (p) => [SC.ox + p[0] * SC.s, SC.oy + p[1] * SC.s];
+  g.font = 'bold 13px system-ui, sans-serif'; g.lineWidth = 2;
+  // where every borne of the parcel falls on the scan, according to the fit (blue circles)
+  if (SC.inv) SC.bornes.forEach(b => { const [x, y] = S(SC.inv.T(b.xy));
+    g.strokeStyle = '#2563eb'; g.lineWidth = 2.5; g.beginPath(); g.arc(x, y, 11, 0, 7); g.stroke();
+    g.fillStyle = '#1d4ed8'; g.strokeStyle = '#fff'; g.lineWidth = 3; g.strokeText(b.lab, x - 30, y + 22); g.fillText(b.lab, x - 30, y + 22); g.lineWidth = 2; });
+  if (!SC.ctl.length) SC.clicks.forEach(c => { const [x, y] = S(c.px); g.strokeStyle = '#fff'; g.fillStyle = '#ea580c'; g.beginPath(); g.arc(x, y, 7, 0, 7); g.fill(); g.stroke(); });
+  SC.ctl.forEach(c => { if (!c) return; const [x, y] = S(c.px);
+    g.strokeStyle = '#fff'; g.fillStyle = '#ea580c'; g.beginPath(); g.arc(x, y, 7, 0, 7); g.fill(); g.stroke();
+    g.fillStyle = '#ea580c'; g.strokeStyle = '#fff'; g.lineWidth = 3; g.strokeText(c.lab, x + 9, y - 8); g.fillText(c.lab, x + 9, y - 8); g.lineWidth = 2; });
+  // the parcel as the coordinates say it is (blue dashed), to see the limits the building must respect
+  if (SC.inv && SC.step === 2) {
+    g.save(); g.setLineDash([8, 6]); g.strokeStyle = '#2563eb'; g.lineWidth = 2;
+    scParcelXY().forEach(r => { g.beginPath(); r.forEach((u, i) => { const [x, y] = S(SC.inv.T(u)); i ? g.lineTo(x, y) : g.moveTo(x, y); }); g.closePath(); g.stroke(); });
+    g.restore();
+  }
+  // where the next corner will go (green): on a borne or on the limit when the click is close to it or outside
+  if (SC.hover && SC.step === 2 && SC.T) {
+    const p = scSnapPx(SC.hover), [x, y] = S(p);
+    if (p.how) { const [hx, hy] = S(SC.hover); g.strokeStyle = '#16a34a'; g.lineWidth = 1.5; g.beginPath(); g.moveTo(hx, hy); g.lineTo(x, y); g.stroke(); }
+    g.strokeStyle = '#16a34a'; g.lineWidth = 2.5; g.beginPath(); g.arc(x, y, 9, 0, 7); g.stroke();
+    if (p.how) { g.fillStyle = '#15803d'; g.strokeStyle = '#fff'; g.lineWidth = 3; const t = p.how === 'borne' ? 'sur la borne' : 'sur la limite'; g.strokeText(t, x + 12, y - 10); g.fillText(t, x + 12, y - 10); }
+    g.lineWidth = 2;
+  }
+  SC.bld.forEach(r => {
+    if (!r.length) return;
+    g.strokeStyle = '#dc2626'; g.fillStyle = 'rgba(220,38,38,.18)'; g.beginPath();
+    r.forEach((p, i) => { const [x, y] = S(p); i ? g.lineTo(x, y) : g.moveTo(x, y); });
+    if (r.length >= 3) { g.closePath(); g.fill(); } g.stroke();
+    r.forEach((p, i) => { const [x, y] = S(p); g.fillStyle = p.how ? '#16a34a' : '#dc2626'; g.beginPath(); g.arc(x, y, 5, 0, 7); g.fill();
+      g.fillStyle = '#7f1d1d'; g.strokeStyle = '#fff'; g.lineWidth = 3; g.strokeText('C' + (i + 1), x + 7, y + 15); g.fillText('C' + (i + 1), x + 7, y + 15); g.lineWidth = 2; });
+  });
+}
+function scWrite() {
+  const rings = SC.bld.filter(r => r.length >= 3).map(r => r.map(p => scUTM(p)));
+  if (!rings.length) return;
+  const txt = rings.map(r => r.map(u => `${u[0].toFixed(2)}  ${u[1].toFixed(2)}`).join('\n')).join('\n\n');
+  const ta = $('df-bati'); if (ta) ta.value = txt;
+  // new file: the scanned plan is joined to its documents (removable in the list)
+  if (SC.file && DOS.cur && !DOS.cur.dossier_id && $('pd-list')) pendAdd([SC.file], DOCS.types.find(t => /plan/i.test(t)) || 'Autre', 'Plan de masse (coins du bâtiment lus dessus)');
+  scClose(); traceDossierPlot(true);
+}
 async function traceDossierPlot(go, view) {
   const box = $('df-site'), bad = (m) => { box.innerHTML = `<span style="color:#b91c1c;">❌ ${m}</span>`; return false; };
   const { rings, bad: lines } = view ? { rings: ringsWithXY(plotRings(DOS.cur.parcelle_geojson)), bad: [] } : parseBornes($('df-coords').value);
@@ -1467,27 +2153,35 @@ async function traceDossierPlot(go, view) {
   if (small >= 0) return bad(`Le polygone ${small + 1} n'a que ${rings[small].length} borne(s) : il en faut au moins 3.`);
   const areas = rings.map(r => ringArea(r.map(p => p.ll)));
   if (areas.some(x => x < 1)) return bad('Les bornes ne forment pas une surface (points confondus ou alignés).');
+  // building(s): optional, same format, separate box
+  const B = view ? { rings: ringsWithXY(plotRings(DOS.cur.batiment_geojson)), bad: [] } : parseBornes($('df-bati') ? $('df-bati').value : '');
+  if (B.bad.length) return bad(`Coin(s) du bâtiment illisible(s) ou hors de Yaoundé : ${B.bad.slice(0, 4).map(l => `« ${esc(l)} »`).join(', ')}.`);
+  const bsmall = B.rings.findIndex(r => r.length < 3);
+  if (bsmall >= 0) return bad(`Le bâtiment ${bsmall + 1} n'a que ${B.rings[bsmall].length} coin(s) : il en faut au moins 3.`);
+  if (B.rings.some(r => ringArea(r.map(p => p.ll)) < 1)) return bad('Les coins du bâtiment ne forment pas une surface (points confondus ou alignés).');
+  const bRings = B.rings;
   const area = areas.reduce((t, x) => t + x, 0), all = rings.flat();
   const lat = all.reduce((t, p) => t + p.ll[1], 0) / all.length, lng = all.reduce((t, p) => t + p.ll[0], 0) / all.length;
   const coords = rings.map(r => r.map(p => p.ll));
   if (!view) {
-    Object.assign(DOS.cur, { parcelle: coords, plotChanged: true, tracedText: $('df-coords').value.trim() });
+    Object.assign(DOS.cur, { parcelle: coords, plotChanged: true, tracedText: $('df-coords').value.trim(),
+      batiment: bRings.length ? bRings.map(r => r.map(p => p.ll)) : null, batiChanged: true, tracedBati: $('df-bati') ? $('df-bati').value.trim() : '' });
     setDossierPoint(lat, lng);
     const sup = $('df-superficie_m2');
     if (sup && !sup.value) sup.value = area.toFixed(2);
   }
-  drawDossierPlot(rings, '⏳ Analyse du site…');
+  drawDossierPlot(rings, '⏳ Analyse du site…', bRings);
   if (go) goToDossierPlot();
   box.innerHTML = '⏳ Analyse du site (arrondissement, quartier, zone)…';
   let html;
   if (!isStaffUser()) {                                  // applicant: the plot and the zone recorded by the town hall
-    box.innerHTML = html = `${DOS.cur.zone_code ? `<div><b>🗺️ Zone :</b> ${esc(DOS.cur.zone_code)} – ${esc(DOS.cur.zone_vocation || '')}</div>` : ''}<div><b>📐 Superficie :</b> ${fmtM(area)} m² · ${all.length} bornes</div>${utmTableHTML(rings)}`;
+    box.innerHTML = html = `${DOS.cur.zone_code ? `<div><b>🗺️ Zone :</b> ${esc(DOS.cur.zone_code)} – ${esc(DOS.cur.zone_vocation || '')}</div>` : ''}<div><b>📐 Superficie :</b> ${fmtM(area)} m² · ${all.length} bornes</div>${utmTableHTML(rings)}${bldHTML(rings, bRings, null)}`;
     setPlotPopup(html);
     return true;
   }
   try {
     const a = await apiJSON('/api/analyse/site', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ parcelle: coords }) });
-    html = siteHTML(a, area, rings);
+    html = siteHTML(a, area, rings) + bldHTML(rings, bRings, a.zone);
     const notes = [];
     if (!view) {
       Object.assign(DOS.cur, { zone_code: a.zone ? String(a.zone.code ?? '').slice(0, 30) : null, zone_vocation: a.zone ? String(a.zone.vocation ?? '').slice(0, 150) : null });
@@ -1498,9 +2192,9 @@ async function traceDossierPlot(go, view) {
       html += '<div class="doc-muted">Arrondissement, quartier et superficie remplis. Cliquez sur 💾 Enregistrer.</div>';
     }
   } catch (e) {
-    html = `<span style="color:#b91c1c;">❌ Analyse impossible : ${esc(e.message)}</span><div>📐 Superficie calculée : ${fmtM(area)} m² · ${all.length} bornes</div>${utmTableHTML(rings)}`;
+    html = `<span style="color:#b91c1c;">❌ Analyse impossible : ${esc(e.message)}</span><div>📐 Superficie calculée : ${fmtM(area)} m² · ${all.length} bornes</div>${utmTableHTML(rings)}${bldHTML(rings, bRings, null)}`;
   }
-  const sys = [...new Set(all.map(p => p.sys).filter(x => x && x !== '32N'))];
+  const sys = [...new Set(all.concat(bRings.flat()).map(p => p.sys).filter(x => x && x !== '32N'))];
   if (sys.length) html = `<div class="site-warn">🔄 Bornes saisies en ${sys.map(x => x === '33N' ? 'UTM 33N' : 'latitude/longitude').join(' et ')} : converties automatiquement en UTM 32N (tableau ci-dessous).</div>` + html;
   box.innerHTML = html;
   setPlotPopup(html);
@@ -2999,6 +3693,11 @@ async function runTool(path, label) {
     else if (path.includes('sync-status')) txt = (j.in_sync ? '✅ Les deux bases sont identiques.\n' : '⚠️ Différences entre la base locale et Supabase :\n') +
       Object.entries(j.status).map(([t, s]) => `${t} : local ${s.local_rows} · cloud ${s.cloud_rows}${s.missing_in_cloud.length ? ` · manquants dans le cloud : ${s.missing_in_cloud.length}` : ''}${s.missing_in_local.length ? ` · manquants en local : ${s.missing_in_local.length}` : ''}`).join('\n');
     else if (path.includes('bati-satellite')) { SAT.data = null; await loadSatellite(true); txt = SAT.data && SAT.data.available ? `✅ Recalculé : ${SAT.total.toLocaleString('fr-FR')} bâtiments analysés.` : '⚠️ ' + ((SAT.data && SAT.data.message) || 'indisponible'); }
+    else if (path.includes('/api/roads/info')) {
+      RD.info = j; RD.cache = {}; RD.last = {}; rdPanel(); rdLegend(); rdRefreshMap();
+      txt = j.database ? `✅ Routes trouvées dans la base ${j.database === 'local' ? 'locale' : 'Supabase'} :\n` + Object.values(j.classes).map(c => `• ${c.label} : ${c.table}${c.filter ? ' (filtre ' + c.filter + ')' : ''}${c.name_column ? ' · noms : ' + c.name_column : ''}\n    ${c.rows == null ? '' : c.rows + ' route(s) · '}SRID ${c.srid}${c.corrected ? ' → corrigé en ' + c.srid_used : ''}${c.centre ? ' · centre ' + c.centre.join(', ') : ''}${c.note ? '\n    ⚠️ ' + c.note : ''}`).join('\n')
+        + (Object.keys(j.classes).length < 3 ? '\n⚠️ Classes manquantes : ' + ['primary', 'secondary', 'tertiary'].filter(k => !j.classes[k]).join(', ') : '') : '⚠️ ' + j.message;
+    }
     else txt = j.message || JSON.stringify(j, null, 1).slice(0, 1500);
     setHTML('ad-out', esc(txt));
   } catch (e) { setHTML('ad-out', `❌ ${esc(e.message)}`); }
@@ -3025,7 +3724,7 @@ setTab(false);
 applyRole();
 setLoginTab('personnel'); setCitizenMode('permit');
 // Choose an up-to-date server, then load everything from it (the welcome screen shows meanwhile)
-pickServer().then((s) => {
+window.SERVER_READY = pickServer().then((s) => {
   if (s.none) setDataStatus('❌ Aucun serveur ne répond (ni sur cet ordinateur, ni en ligne). Démarrez server.js ou vérifiez Render.', 'error');
   else if (s.old) setDataStatus(`⚠️ Le serveur ${s.base} n'est pas à jour (ancien server.js) : remplacez-le et redémarrez / redéployez.`, 'error');
   else if (s.skipped) console.info(`MBANI: serveur utilisé ${s.base} (version ${s.version}).`);
@@ -3047,7 +3746,7 @@ const V3D_CSS = `
   #view3d.open { display: block; }
   #v3d-map { position: absolute; inset: 0; }
   #v3d-panel { position: absolute; top: 12px; left: 12px; z-index: 2; width: 270px; max-width: calc(100vw - 24px); background: rgba(255,255,255,.96);
-    border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,.35); padding: 12px 14px; font: 13px/1.35 system-ui, sans-serif; color: #0f172a; }
+    border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,.35); padding: 12px 14px; font: 13px/1.35 system-ui, sans-serif; color: #0f172a; max-height: calc(100vh - 90px); overflow-y: auto; }
   #v3d-panel h3 { margin: 0 0 2px; font-size: 15px; } #v3d-panel .sub { color: #64748b; font-size: 12px; margin-bottom: 8px; }
   #v3d-panel .seg { display: flex; gap: 4px; margin: 6px 0; } #v3d-panel .seg button { flex: 1; border: 1px solid #cbd5e1; background: #fff; border-radius: 8px; padding: 6px 4px; font-weight: 600; font-size: 12px; cursor: pointer; }
   #v3d-panel .seg button.on { background: #0f172a; color: #fff; border-color: #0f172a; }
@@ -3067,6 +3766,13 @@ const V3D_CSS = `
   #v3d-tools { position: absolute; right: 12px; bottom: 34px; z-index: 2; display: flex; flex-direction: column; gap: 6px; }
   #v3d-tools button { border: 0; background: rgba(255,255,255,.96); border-radius: 10px; padding: 9px 12px; font-weight: 700; cursor: pointer; box-shadow: 0 6px 18px rgba(0,0,0,.3); font-size: 13px; }
   #v3d-tools button.on { background: #0f172a; color: #fff; }
+  .v3d-dlb { width: 100%; margin: 8px 0 2px; border: 0; background: #1d4ed8; color: #fff; border-radius: 10px; padding: 9px; font-weight: 700; cursor: pointer; }
+  .v3d-dlb.on { background: #0f172a; }
+  #v3d-dl { border-top: 1px solid #e2e8f0; margin-top: 6px; padding-top: 6px; }
+  .v3d-dlgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+  .v3d-dlgrid button { border: 1px solid #cbd5e1; background: #fff; border-radius: 9px; padding: 6px 4px; cursor: pointer; display: flex; flex-direction: column; align-items: center; line-height: 1.2; }
+  .v3d-dlgrid button:hover { border-color: #1d4ed8; background: #eff6ff; } .v3d-dlgrid button small { color: #64748b; font-size: 10.5px; }
+  .v3d-dlgrid button.wide { grid-column: 1 / -1; }
   #v3d-msg { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); color: #fff; font: 600 15px system-ui, sans-serif; z-index: 1; text-align: center; }
   .v3d-pop { font: 13px/1.4 system-ui, sans-serif; } .v3d-pop b.t { font-size: 14px; } .v3d-pop button { margin-top: 6px; border: 0; background: #0f172a; color: #fff; border-radius: 6px; padding: 5px 10px; cursor: pointer; }
   @media (max-width: 768px) {
@@ -3102,6 +3808,22 @@ function v3dSetup() {
         <label class="ck"><input type="checkbox" id="v3d-terrain"> Relief (collines de Yaoundé)</label>
         <label class="ck staff-only"><input type="checkbox" id="v3d-dos" checked> Dossiers déposés (en attente / refusés)</label>
         <div class="sub" style="margin:6px 0 0">Clic droit + glisser (ou 2 doigts) pour incliner et tourner.</div>
+        <button type="button" id="v3d-dl-btn" class="v3d-dlb">⬇️ Télécharger les bâtiments 3D</button>
+        <div id="v3d-dl" hidden>
+          <b>Quels bâtiments ?</b>
+          <div class="seg" id="v3d-dl-scope"><button type="button" data-s="all" class="on">Tous</button><button type="button" data-s="view">Dans la vue</button><button type="button" data-s="hits">Recherche</button></div>
+          <label class="ck"><input type="checkbox" id="v3d-dl-parcels" checked> Avec les parcelles</label>
+          <label class="ck staff-only"><input type="checkbox" id="v3d-dl-dos"> Avec les dossiers déposés</label>
+          <div class="sub" id="v3d-dl-n" style="margin:4px 0"></div>
+          <div class="v3d-dlgrid">
+            <button type="button" data-f="kml"><b>KML</b><small>Google Earth</small></button>
+            <button type="button" data-f="obj"><b>OBJ</b><small>Blender, SketchUp</small></button>
+            <button type="button" data-f="cityjson"><b>CityJSON</b><small>SIG 3D (LoD1)</small></button>
+            <button type="button" data-f="geojson"><b>GeoJSON</b><small>QGIS, ArcGIS</small></button>
+            <button type="button" data-f="png" class="wide"><b>🖼️ Image PNG</b><small>de la vue 3D actuelle</small></button>
+          </div>
+          <div class="sub" id="v3d-dl-st" style="margin:4px 0 0"></div>
+        </div>
       </div></div>
     <button id="v3d-close" type="button">✕ Fermer la 3D</button>
     <div id="v3d-tools"><button id="v3d-pitch" type="button" class="on">3D</button><button id="v3d-rotate" type="button">⟳ Tourner</button><button id="v3d-north" type="button">⬆ Nord</button></div>`;
@@ -3119,6 +3841,10 @@ function v3dSetup() {
   $('v3d-find').onsubmit = (e) => { e.preventDefault(); v3dSearch($('v3d-q').value); };
   $('v3d-q').oninput = (e) => { if (!e.target.value.trim()) v3dSearch(''); };
   $('v3d-dos').onchange = (e) => { V3D.dossiers = e.target.checked; v3dDossierVis(); };
+  $('v3d-dl-btn').onclick = () => { const d = $('v3d-dl'); d.hidden = !d.hidden; $('v3d-dl-btn').classList.toggle('on', !d.hidden); if (!d.hidden) v3dDlCount(); };
+  document.querySelectorAll('#v3d-dl-scope button').forEach(b => b.onclick = () => { V3D.dlScope = b.dataset.s; v3dSeg('v3d-dl-scope', b); v3dDlCount(); });
+  ['v3d-dl-parcels', 'v3d-dl-dos'].forEach(id => $(id).onchange = v3dDlCount);
+  document.querySelectorAll('.v3d-dlgrid button').forEach(b => b.onclick = () => v3dExport(b.dataset.f));
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && V3D.open) open3D(false); });
 }
 const v3dSeg = (id, b) => document.querySelectorAll(`#${id} button`).forEach(x => x.classList.toggle('on', x === b));
@@ -3167,10 +3893,12 @@ function v3dBuildData() {
     const raw = String(d.nombre_niveaux || '1');
     const lv = Math.max(1, parseInt((raw.match(/\d+/) || ['1'])[0], 10) + (/^\s*(g|r|rdc)\s*\+/i.test(raw) ? 1 : 0));
     const props = { key: 'D' + d.dossier_id, did: d.dossier_id, num: String(d.numero_dossier || ''), holder: String(d.proprietaire_nom || ''), dec: d.decision,
-      lv, h: lv * 3, q: String(d.quartier || ''), arr: String(d.arrondissement || ''), works: [d.nature_travaux, d.usage_bati].filter(Boolean).join(' · '),
+      lv, h: parseFloat(d.hauteur_m) > 0 ? +parseFloat(d.hauteur_m) : lv * 3, q: String(d.quartier || ''), arr: String(d.arrondissement || ''), works: [d.nature_travaux, d.usage_bati].filter(Boolean).join(' · '),
       dep: d.date_depot ? fmtDay(fullDate(d.date_depot)) : '', motif: String(d.motif_decision || ''), zone: d.zone_code ? `${d.zone_code} – ${d.zone_vocation || ''}` : '' };
-    let g = null; try { g = typeof d.parcelle_geojson === 'string' ? JSON.parse(d.parcelle_geojson) : d.parcelle_geojson; } catch (e) {}
-    if (g && (g.type === 'Polygon' || g.type === 'MultiPolygon')) dos.push({ type: 'Feature', geometry: g, properties: props });
+    const gj = (v) => { try { const g = typeof v === 'string' ? JSON.parse(v) : v; return g && (g.type === 'Polygon' || g.type === 'MultiPolygon') ? g : null; } catch (e) { return null; } };
+    const g = gj(d.parcelle_geojson), b = gj(d.batiment_geojson);
+    if (g) dos.push({ type: 'Feature', geometry: g, properties: { ...props, kind: 'p' } });                 // dashed plot
+    if (b || g) dos.push({ type: 'Feature', geometry: b || g, properties: { ...props, kind: 'b' } });     // volume: the building, or the whole plot
   });
   // search index: every permit and file that can be placed on the 3D map
   const words = (p) => normTxt([p.num, p.holder, p.q, p.arr].join(' '));
@@ -3261,9 +3989,9 @@ function v3dLayers(lib, blds, parcels, dos) {
   // files not yet accepted: dashed plot + see-through volume asked (orange = stand-by, red = refused)
   const DCOL = ['match', ['get', 'dec'], 'Refusé', '#dc2626', '#f59e0b'];
   m.addSource('d-plot', { type: 'geojson', data: dos });
-  m.addLayer({ id: 'd-plot-fill', type: 'fill', source: 'd-plot', paint: { 'fill-color': DCOL, 'fill-opacity': 0.2 } });
-  m.addLayer({ id: 'd-plot-line', type: 'line', source: 'd-plot', paint: { 'line-color': DCOL, 'line-width': 2.5, 'line-dasharray': [2, 1.5] } });
-  m.addLayer({ id: 'd-vol', type: 'fill-extrusion', source: 'd-plot', paint: { 'fill-extrusion-color': DCOL, 'fill-extrusion-height': ['get', 'h'], 'fill-extrusion-opacity': 0.35 } });
+  m.addLayer({ id: 'd-plot-fill', type: 'fill', source: 'd-plot', filter: ['!=', ['get', 'kind'], 'b'], paint: { 'fill-color': DCOL, 'fill-opacity': 0.2 } });
+  m.addLayer({ id: 'd-plot-line', type: 'line', source: 'd-plot', filter: ['!=', ['get', 'kind'], 'b'], paint: { 'line-color': DCOL, 'line-width': 2.5, 'line-dasharray': [2, 1.5] } });
+  m.addLayer({ id: 'd-vol', type: 'fill-extrusion', source: 'd-plot', filter: ['==', ['get', 'kind'], 'b'], paint: { 'fill-extrusion-color': DCOL, 'fill-extrusion-height': ['get', 'h'], 'fill-extrusion-opacity': 0.45 } });
   // search result: yellow outline on the plots and buildings found
   m.addLayer({ id: 'hl-parcel', type: 'line', source: 'p-parcel', filter: ['in', ['get', 'key'], ['literal', []]], paint: { 'line-color': '#facc15', 'line-width': 5 } });
   m.addLayer({ id: 'hl-bld', type: 'line', source: 'p-bld', filter: ['in', ['get', 'key'], ['literal', []]], paint: { 'line-color': '#facc15', 'line-width': 4 } });
@@ -3288,6 +4016,204 @@ function v3dPaint() {
   m.setPaintProperty('p-bld', 'fill-extrusion-color', color);
   v3dLegend();
 }
+// ---- Download of the 3D buildings: KML (Google Earth), OBJ (Blender, SketchUp), CityJSON LoD1, GeoJSON, PNG ----
+// The buildings are block models (LoD1): footprint raised to the height of the permit (or levels x 3 m), on the ground (z = 0).
+// Names of holders go out only for the staff; a public visitor gets the permit number, the height and the place.
+function v3dDlItems() {
+  const scope = V3D.dlScope || 'all', withP = $('v3d-dl-parcels') && $('v3d-dl-parcels').checked;
+  const withD = isStaffUser() && $('v3d-dl-dos') && $('v3d-dl-dos').checked;
+  const src = v3dBuildData();
+  let keys = null;
+  if (scope === 'hits') keys = new Set((V3D.hits || []).map(h => h.key));
+  const inView = (f) => {
+    if (scope !== 'view' || !V3D.map) return true;
+    const b = V3D.map.getBounds(); let x = 0, y = 0, k = 0;
+    const walk = (c) => typeof c[0] === 'number' ? (x += c[0], y += c[1], k++) : c.forEach(walk);
+    walk(f.geometry.coordinates); return k && b.contains([x / k, y / k]);
+  };
+  const keep = (f) => (!keys || keys.has(f.properties.key)) && inView(f);
+  const out = [];
+  src.blds.features.filter(keep).forEach(f => out.push({ kind: 'bld', f, h: f.properties.h, col: f.properties.ok ? 'ok' : 'no' }));
+  if (withP) src.parcels.features.filter(keep).forEach(f => out.push({ kind: 'parcel', f, h: 0, col: 'parcel' }));
+  if (withD) src.dos.features.filter(keep).forEach(f => out.push(f.properties.kind === 'b'
+    ? { kind: 'dos', f, h: f.properties.h, col: f.properties.dec === 'Refusé' ? 'ref' : 'wait' }
+    : (withP ? { kind: 'parcel', f, h: 0, col: 'parcel' } : null)));
+  return out.filter(Boolean);
+}
+function v3dDlCount() {
+  const it = v3dDlItems(), b = it.filter(x => x.kind !== 'parcel').length, p = it.length - b;
+  setHTML('v3d-dl-n', (V3D.dlScope === 'hits' && !(V3D.hits || []).length) ? '⚠️ Faites d\'abord une recherche (case ci-dessus).'
+    : `${b} bâtiment(s)${p ? ` et ${p} parcelle(s)` : ''} à exporter.`);
+}
+// Info written in the files: no holder name for a public visitor
+function v3dDlProps(x) {
+  const p = x.f.properties, staff = isStaffUser();
+  const o = { type: x.kind === 'parcel' ? 'parcelle' : x.kind === 'dos' ? 'dossier' : 'batiment_permis', numero: p.num || '' };
+  if (x.kind !== 'parcel') Object.assign(o, { hauteur_m: +(+x.h).toFixed(1), niveaux: p.lv || null, hauteur_donnee: p.given === undefined ? null : !!p.given,
+    conformite: x.kind === 'bld' ? (p.ok ? 'conforme' : 'non conforme') : (p.dec || 'En attente'), quartier: p.q || '', arrondissement: p.arr || '' });
+  if (staff && p.holder) o.titulaire = p.holder;
+  return o;
+}
+// Outer rings of a feature, in WGS84 and in UTM 32N (anticlockwise, without the repeated last point)
+function v3dRings(f) {
+  const g = f.geometry, polys = g.type === 'Polygon' ? [g.coordinates] : g.coordinates;
+  return polys.map(pl => {
+    let r = pl[0].slice(); if (r.length > 1 && r[0][0] === r[r.length - 1][0] && r[0][1] === r[r.length - 1][1]) r.pop();
+    let u = r.map(c => toUTM(c[0], c[1])), a = 0;
+    u.forEach((p, i) => { const q = u[(i + 1) % u.length]; a += p[0] * q[1] - q[0] * p[1]; });
+    if (a < 0) { r = r.reverse(); u = u.reverse(); }
+    return { ll: r, utm: u };
+  }).filter(r => r.ll.length >= 3);
+}
+const V3D_COL = { ok: [34, 197, 94], no: [239, 68, 68], wait: [245, 158, 11], ref: [220, 38, 38], parcel: [0, 210, 255] };
+const V3D_COLNAME = { ok: 'Permis conforme', no: 'Permis non conforme', wait: 'Dossier en attente', ref: 'Dossier refusé', parcel: 'Parcelle' };
+function v3dSave(name, data, type) {
+  const blob = data instanceof Blob ? data : new Blob([data], { type });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+// Small ZIP writer (no compression), to give an OBJ with its colours (MTL) and a note in one file
+function v3dZip(files) {
+  const T = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; T[n] = c >>> 0; }
+  const crc = (b) => { let c = 0xFFFFFFFF; for (let i = 0; i < b.length; i++) c = T[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+  const enc = new TextEncoder(), parts = [], cen = []; let off = 0;
+  const d = new Date(), dt = ((d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)), dd = (((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate());
+  files.forEach(([name, text]) => {
+    const nm = enc.encode(name), data = enc.encode(text), c = crc(data);
+    const h = new DataView(new ArrayBuffer(30));
+    [[0, 0x04034b50, 4], [4, 20, 2], [6, 0x0800, 2], [8, 0, 2], [10, dt, 2], [12, dd, 2], [14, c, 4], [18, data.length, 4], [22, data.length, 4], [26, nm.length, 2], [28, 0, 2]]
+      .forEach(([o, v, n]) => n === 4 ? h.setUint32(o, v, true) : h.setUint16(o, v, true));
+    const ce = new DataView(new ArrayBuffer(46));
+    [[0, 0x02014b50, 4], [4, 20, 2], [6, 20, 2], [8, 0x0800, 2], [10, 0, 2], [12, dt, 2], [14, dd, 2], [16, c, 4], [20, data.length, 4], [24, data.length, 4], [28, nm.length, 2],
+      [30, 0, 2], [32, 0, 2], [34, 0, 2], [36, 0, 2], [38, 0, 4], [42, off, 4]].forEach(([o, v, n]) => n === 4 ? ce.setUint32(o, v, true) : ce.setUint16(o, v, true));
+    parts.push(h, nm, data); cen.push(ce, nm); off += 30 + nm.length + data.length;
+  });
+  const size = cen.reduce((s, x) => s + x.byteLength, 0), e = new DataView(new ArrayBuffer(22));
+  [[0, 0x06054b50, 4], [8, files.length, 2], [10, files.length, 2], [12, size, 4], [16, off, 4]].forEach(([o, v, n]) => n === 4 ? e.setUint32(o, v, true) : e.setUint16(o, v, true));
+  return new Blob([...parts, ...cen, e], { type: 'application/zip' });
+}
+
+function v3dKML(items) {
+  const x = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const abgr = (c, a) => [a, c[2], c[1], c[0]].map(v => v.toString(16).padStart(2, '0')).join('');
+  const styles = Object.entries(V3D_COL).map(([k, c]) => `<Style id="${k}"><LineStyle><color>${abgr(c, 255)}</color><width>${k === 'parcel' ? 2 : 1}</width></LineStyle><PolyStyle><color>${abgr(c, k === 'parcel' ? 70 : 220)}</color></PolyStyle></Style>`).join('');
+  const pm = items.map(it => {
+    const p = v3dDlProps(it), d = Object.entries(p).filter(([, v]) => v !== '' && v !== null).map(([k, v]) => `<Data name="${x(k)}"><value>${x(v)}</value></Data>`).join('');
+    const polys = v3dRings(it.f).map(r => {
+      const cs = r.ll.concat([r.ll[0]]).map(c => `${c[0].toFixed(7)},${c[1].toFixed(7)},${it.kind === 'parcel' ? 0 : (+it.h).toFixed(2)}`).join(' ');
+      return it.kind === 'parcel' ? `<Polygon><tessellate>1</tessellate><altitudeMode>clampToGround</altitudeMode><outerBoundaryIs><LinearRing><coordinates>${cs}</coordinates></LinearRing></outerBoundaryIs></Polygon>`
+        : `<Polygon><extrude>1</extrude><altitudeMode>relativeToGround</altitudeMode><outerBoundaryIs><LinearRing><coordinates>${cs}</coordinates></LinearRing></outerBoundaryIs></Polygon>`;
+    }).join('');
+    const nm = `${p.type === 'parcelle' ? 'Parcelle' : p.type === 'dossier' ? 'Dossier' : 'Permis'} ${p.numero}${p.hauteur_m ? ` — ${p.hauteur_m} m` : ''}`;
+    return `<Placemark><name>${x(nm)}</name><styleUrl>#${it.col}</styleUrl><ExtendedData>${d}</ExtendedData><MultiGeometry>${polys}</MultiGeometry></Placemark>`;
+  });
+  const fold = (k, t) => { const l = items.map((it, i) => it.kind === k ? pm[i] : '').join(''); return l ? `<Folder><name>${t}</name>${l}</Folder>` : ''; };
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>MBANI WebGIS — bâtiments 3D (${fmtDay(new Date())})</name>`
+    + `<description>Bâtiments des permis de construire de Yaoundé élevés à leur hauteur (LoD1). Source : MBANI WebGIS.</description>${styles}`
+    + fold('bld', 'Bâtiments des permis') + fold('dos', 'Dossiers déposés') + fold('parcel', 'Parcelles') + `</Document></kml>`;
+}
+
+// OBJ: local metres from an origin in UTM 32N (written in the note), Y = height (convention of Blender and most 3D viewers)
+function v3dOBJ(items) {
+  let mx = Infinity, my = Infinity;
+  items.forEach(it => v3dRings(it.f).forEach(r => r.utm.forEach(p => { mx = Math.min(mx, p[0]); my = Math.min(my, p[1]); })));
+  const ox = Math.floor(mx / 100) * 100, oy = Math.floor(my / 100) * 100;
+  const v = [], f = [], o = [`# MBANI WebGIS — bâtiments 3D (LoD1) — ${fmtDay(new Date())}`, `# Origine (0,0,0) = UTM 32N (EPSG:32632) X ${ox} m, Y ${oy} m ; axe Y = hauteur (m) ; axe -Z = nord`, 'mtllib batiments_3d.mtl'];
+  let n = 0;
+  const V = (x, y, h) => { v.push(`v ${(x - ox).toFixed(3)} ${(+h).toFixed(3)} ${(-(y - oy)).toFixed(3)}`); return ++n; };
+  items.forEach((it, i) => {
+    const p = v3dDlProps(it);
+    f.push(`o ${(p.type + '_' + (p.numero || i)).replace(/[^\w.-]+/g, '_')}_${i + 1}`, `usemtl ${it.col}`);
+    v3dRings(it.f).forEach(r => {
+      const h = it.kind === 'parcel' ? 0.05 : Math.max(0.1, +it.h);
+      const bot = r.utm.map(q => V(q[0], q[1], it.kind === 'parcel' ? 0.02 : 0)), top = r.utm.map(q => V(q[0], q[1], h));
+      f.push('f ' + top.join(' '));                                   // roof (seen from above)
+      if (it.kind === 'parcel') return;
+      f.push('f ' + bot.slice().reverse().join(' '));                 // floor
+      for (let k = 0; k < r.utm.length; k++) { const k2 = (k + 1) % r.utm.length; f.push(`f ${bot[k]} ${bot[k2]} ${top[k2]} ${top[k]}`); }   // walls
+    });
+  });
+  const mtl = Object.entries(V3D_COL).map(([k, c]) => `newmtl ${k}\n# ${V3D_COLNAME[k]}\nKd ${c.map(x => (x / 255).toFixed(3)).join(' ')}\nKa 0.1 0.1 0.1\nd ${k === 'parcel' ? 0.5 : 1}\nillum 1\n`).join('\n');
+  const note = `MBANI WebGIS — bâtiments 3D (LoD1)\r\nDate : ${fmtDay(new Date())}\r\n\r\nFichiers : batiments_3d.obj (géométrie) et batiments_3d.mtl (couleurs). Gardez-les dans le même dossier.\r\n`
+    + `Unités : mètres. Axe Y = hauteur ; axe X = est ; axe -Z = nord.\r\nOrigine (0,0,0) = WGS 84 / UTM zone 32N (EPSG:32632) : X = ${ox} m, Y = ${oy} m.\r\n`
+    + `Hauteur : hauteur du permis, ou niveaux x 3 m quand elle n'est pas donnée. Le sol est plat (z = 0) : le relief n'est pas inclus.\r\n\r\n`
+    + `Couleurs : vert = permis conforme ; rouge = non conforme ; orange = dossier en attente ; rouge foncé = dossier refusé ; bleu clair = parcelle.\r\n\r\n`
+    + `Ouvrir : Blender (Fichier > Importer > Wavefront .obj), SketchUp (Fichier > Importer, version Pro ou extension OBJ), Visionneuse 3D de Windows, MeshLab.\r\n`;
+  return v3dZip([['batiments_3d.obj', o.concat(v, f).join('\n') + '\n'], ['batiments_3d.mtl', mtl], ['LISEZ-MOI.txt', note]]);
+}
+
+// CityJSON 1.1, LoD1 solids in UTM 32N, coordinates in millimetres (transform)
+function v3dCityJSON(items) {
+  let mx = Infinity, my = Infinity;
+  items.forEach(it => v3dRings(it.f).forEach(r => r.utm.forEach(p => { mx = Math.min(mx, p[0]); my = Math.min(my, p[1]); })));
+  const tx = Math.floor(mx), ty = Math.floor(my), verts = [], idx = new Map(), objs = {};
+  const V = (x, y, z) => { const a = [Math.round((x - tx) * 1000), Math.round((y - ty) * 1000), Math.round(z * 1000)], k = a.join(','); if (!idx.has(k)) { idx.set(k, verts.length); verts.push(a); } return idx.get(k); };
+  items.forEach((it, i) => {
+    const p = v3dDlProps(it), id = `${p.type}_${String(p.numero || i).replace(/[^\w.-]+/g, '_')}_${i + 1}`;
+    const rings = v3dRings(it.f);
+    if (it.kind === 'parcel') {
+      objs[id] = { type: 'LandUse', attributes: p, geometry: [{ type: 'MultiSurface', lod: '1', boundaries: rings.map(r => [r.utm.map(q => V(q[0], q[1], 0))]) }] };
+      return;
+    }
+    const h = Math.max(0.1, +it.h);
+    const solids = rings.map(r => {
+      const b = r.utm.map(q => V(q[0], q[1], 0)), t = r.utm.map(q => V(q[0], q[1], h)), shell = [[b.slice().reverse()], [t]];
+      for (let k = 0; k < b.length; k++) { const k2 = (k + 1) % b.length; shell.push([[b[k], b[k2], t[k2], t[k]]]); }
+      return [shell];
+    });
+    objs[id] = { type: 'Building', attributes: { ...p, measuredHeight: +h.toFixed(2), storeysAboveGround: p.niveaux || undefined },
+      geometry: solids.length === 1 ? [{ type: 'Solid', lod: '1', boundaries: solids[0] }] : [{ type: 'MultiSolid', lod: '1', boundaries: solids }] };
+  });
+  return JSON.stringify({ type: 'CityJSON', version: '1.1', transform: { scale: [0.001, 0.001, 0.001], translate: [tx, ty, 0] },
+    metadata: { referenceSystem: 'https://www.opengis.net/def/crs/EPSG/0/32632', title: 'MBANI WebGIS — bâtiments des permis de construire, Yaoundé (LoD1)', referenceDate: new Date().toISOString().slice(0, 10) },
+    CityObjects: objs, vertices: verts });
+}
+
+function v3dGeoJSON(items) {
+  return JSON.stringify({ type: 'FeatureCollection', name: 'mbani_batiments_3d',
+    features: items.map(it => ({ type: 'Feature', properties: { ...v3dDlProps(it), base_m: 0, couleur: V3D_COLNAME[it.col] },
+      geometry: it.f.geometry })) });
+}
+
+// Image of the current 3D view, with a title band, the date and the north
+function v3dPNG() {
+  const m = V3D.map; if (!m) return;
+  setHTML('v3d-dl-st', '⏳ Capture de la vue…');
+  m.once('render', () => {
+    const src = m.getCanvas(), W = src.width, H = src.height, band = Math.round(H * 0.07), c = document.createElement('canvas');
+    c.width = W; c.height = H + band; const g = c.getContext('2d');
+    g.drawImage(src, 0, 0);
+    g.fillStyle = '#0f172a'; g.fillRect(0, H, W, band);
+    g.fillStyle = '#fff'; g.font = `700 ${Math.round(band * 0.36)}px system-ui, sans-serif`; g.textBaseline = 'middle';
+    g.fillText('MBANI WebGIS — Bâtiments des permis de construire en 3D, Yaoundé', band * 0.4, H + band / 2);
+    g.font = `${Math.round(band * 0.28)}px system-ui, sans-serif`; g.textAlign = 'right';
+    g.fillText(`${fmtDay(new Date())} · Imagerie © Google · © OpenStreetMap`, W - band * 0.4, H + band / 2);
+    const r = band * 0.55, cx = W - r * 1.6, cy = r * 1.6;                          // north arrow turned with the camera
+    g.save(); g.translate(cx, cy); g.fillStyle = 'rgba(255,255,255,.9)'; g.beginPath(); g.arc(0, 0, r, 0, 7); g.fill();
+    g.rotate(-m.getBearing() * Math.PI / 180); g.fillStyle = '#b91c1c'; g.beginPath(); g.moveTo(0, -r * 0.8); g.lineTo(r * 0.3, r * 0.3); g.lineTo(-r * 0.3, r * 0.3); g.fill();
+    g.fillStyle = '#0f172a'; g.textAlign = 'center'; g.font = `700 ${Math.round(r * 0.5)}px system-ui`; g.fillText('N', 0, r * 0.55); g.restore();
+    try { c.toBlob(b => { v3dSave(`mbani_vue_3d_${new Date().toISOString().slice(0, 10)}.png`, b); setHTML('v3d-dl-st', '<span style="color:#15803d">✅ Image enregistrée.</span>'); }, 'image/png'); }
+    catch (e) { setHTML('v3d-dl-st', '❌ Capture impossible : ' + esc(e.message)); }
+  });
+  m.triggerRepaint();
+}
+
+function v3dExport(fmt) {
+  if (fmt === 'png') return v3dPNG();
+  const items = v3dDlItems();
+  if (!items.some(x => x.kind !== 'parcel') && !items.length) { setHTML('v3d-dl-st', '<span style="color:#b91c1c">Rien à exporter : changez le choix « Quels bâtiments ? ».</span>'); return; }
+  const day = new Date().toISOString().slice(0, 10), base = `mbani_batiments_3d_${day}`;
+  try {
+    if (fmt === 'kml') v3dSave(base + '.kml', v3dKML(items), 'application/vnd.google-earth.kml+xml');
+    else if (fmt === 'obj') v3dSave(base + '_obj.zip', v3dOBJ(items));
+    else if (fmt === 'cityjson') v3dSave(base + '.city.json', v3dCityJSON(items), 'application/json');
+    else if (fmt === 'geojson') v3dSave(base + '.geojson', v3dGeoJSON(items), 'application/geo+json');
+    const tip = { kml: 'ouvrez-le dans Google Earth : les bâtiments s\'élèvent à leur hauteur.', obj: 'décompressez, puis importez le .obj dans Blender ou SketchUp.',
+      cityjson: 'ouvrez-le dans QGIS (extension CityJSON Loader) ou sur ninja.cityjson.org.', geojson: 'dans QGIS : Propriétés > Vue 3D > Extrusion = champ « hauteur_m ».' }[fmt];
+    setHTML('v3d-dl-st', `<span style="color:#15803d">✅ ${items.length} objet(s) exporté(s) — ${tip}</span>`);
+  } catch (e) { setHTML('v3d-dl-st', '❌ Export impossible : ' + esc(e.message)); }
+}
+
 function v3dLegend() {
   setHTML('v3d-legend', V3D.colorBy === 'height'
     ? '<div class="ramp"></div><div class="rampl"><span>3 m</span><span>9 m</span><span>15 m</span><span>30 m +</span></div>'
@@ -3371,7 +4297,7 @@ function v3dOpenHit(h) {
 }
 function v3dPermitPopup(p, at) {
   if (V3D.pop) V3D.pop.remove();
-  V3D.pop = new maplibregl.Popup({ maxWidth: '280px' }).setLngLat(at).setHTML(`<div class="v3d-pop"><b class="t">Permis ${esc(p.num)}</b><br>${esc(p.holder)}<br>
+  V3D.pop = new maplibregl.Popup({ maxWidth: '380px', className: 'v3d-big' }).setLngLat(at).setHTML(`<div class="v3d-pop"><b class="t">Permis ${esc(p.num)}</b><br>${esc(p.holder)}<br>
       ${p.arr ? esc(p.arr) : ''}${p.q ? ' · ' + esc(p.q) : ''}<br>
       🏢 ${p.lv} niveau(x) · <b>${p.h} m</b>${p.given === true || p.given === 'true' ? '' : ' <small>(estimée : 3 m par niveau)</small>'}<br>
       ${p.ok === true || p.ok === 'true' ? '<span style="color:#15803d;font-weight:700">✔ Conforme</span>' : '<span style="color:#b91c1c;font-weight:700">✖ Non conforme</span>'}<br>
@@ -3381,7 +4307,7 @@ function v3dPermitPopup(p, at) {
 function v3dDossierPopup(p, at) {
   if (V3D.pop) V3D.pop.remove();
   const did = +p.did;
-  V3D.pop = new maplibregl.Popup({ maxWidth: '300px' }).setLngLat(at).setHTML(`<div class="v3d-pop"><b class="t">Dossier ${esc(p.num)}</b>
+  V3D.pop = new maplibregl.Popup({ maxWidth: '380px', className: 'v3d-big' }).setLngLat(at).setHTML(`<div class="v3d-pop"><b class="t">Dossier ${esc(p.num)}</b>
       ${decisionBadge({ _dossier: true, decision: p.dec })}<br>${esc(p.holder)}<br>
       ${p.arr ? esc(p.arr) : ''}${p.q ? ' · ' + esc(p.q) : ''}${p.dep ? `<br>Déposé le ${esc(p.dep)}` : ''}${p.works ? `<br>${esc(p.works)}` : ''}
       <br>🏗️ Volume demandé : ${p.lv} niveau(x) ≈ ${p.h} m${p.zone ? `<br>🗺️ Zone ${esc(p.zone)}` : ''}
@@ -3433,7 +4359,7 @@ function v3dDossierVis() {
 // the road as drawn in OSM: the edge of the road is about half the road width closer.
 const ROAD = { cache: {}, layer: L.layerGroup(), servers: ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter'] };
 const MAIN_RX = /^(motorway|trunk|primary|secondary|tertiary)(_link)?$/;
-const ROAD_TYPE = { motorway: 'autoroute', trunk: 'route nationale', primary: 'route principale', secondary: 'route secondaire', tertiary: 'route tertiaire',
+const ROAD_TYPE = { motorway: 'autoroute', trunk: 'route nationale', primary: 'route primaire', secondary: 'route secondaire', tertiary: 'route tertiaire',
   unclassified: 'route non classée', residential: 'rue de quartier', living_street: 'rue résidentielle', road: 'route', track: 'piste' };
 const roadType = (t) => ROAD_TYPE[String(t || '').replace('_link', '')] || t || 'route';
 const fmtDist = (m) => m >= 1000 ? (m / 1000).toLocaleString('fr-FR', { maximumFractionDigits: 2 }) + ' km' : Math.round(m) + ' m';
@@ -3512,8 +4438,8 @@ async function roadDistance(key, r) {
 function roadHTML(o, r, compact) {
   const line = (lbl, h, col) => h
     ? `<div><b style="color:${col}">${lbl} :</b> <b>${fmtDist(h.d)}</b> — ${esc(h.name || 'sans nom')} <small>(${esc(roadType(h.type))})</small></div>`
-    : `<div><b style="color:${col}">${lbl} :</b> ${lbl.startsWith('Route principale') ? 'aucune à moins de 4 km' : 'aucune à moins de 500 m'}</div>`;
-  let html = line('Route la plus proche', o.near, '#0284c7') + line('Route principale', o.main, '#ea580c');
+    : `<div><b style="color:${col}">${lbl} :</b> ${lbl.startsWith('Route primaire') ? 'aucune à moins de 4 km' : 'aucune à moins de 500 m'}</div>`;
+  let html = line('Route la plus proche', o.near, '#0284c7') + line('Route primaire', o.main, '#ea580c');
   const need = parseFloat(r && r.retrait_minimal_m), decl = parseFloat(r && r.recul_voies_publiques);
   if (!compact && (need > 0 || decl > 0)) {
     html += `<div style="margin-top:4px">${decl > 0 ? `Recul déclaré dans le permis : <b>${decl} m</b>. ` : ''}${need > 0 ? `Recul minimal exigé (certificat d'urbanisme) : <b>${need} m</b>.` : ''}</div>`;
@@ -3530,7 +4456,7 @@ function drawRoadLines2D(o) {
   if (!map.hasLayer(ROAD.layer)) ROAD.layer.addTo(map);
   const ll = (p) => { const [lng, lat] = toWGS(p[0], p[1]); return [lat, lng]; };
   const b = L.latLngBounds([]);
-  [[o.near, '#0284c7', 'Route la plus proche'], [o.main, '#ea580c', 'Route principale']].forEach(([h, col, lbl]) => {
+  [[o.near, '#0284c7', 'Route la plus proche'], [o.main, '#ea580c', 'Route primaire']].forEach(([h, col, lbl]) => {
     if (!h) return;
     const a = ll(h.p), z = ll(h.q);
     L.polyline([a, z], { color: col, weight: 4, dashArray: '8 6' }).bindTooltip(`${lbl} : ${fmtDist(h.d)}`, { permanent: true, direction: 'center', className: 'dist-label' }).addTo(ROAD.layer);
@@ -3577,7 +4503,8 @@ function v3dRoadLines(o) {
   const data = { type: 'FeatureCollection', features: feats };
   if (m.getSource('road-d')) { m.getSource('road-d').setData(data); return; }
   m.addSource('road-d', { type: 'geojson', data });
-  m.addLayer({ id: 'road-d-line', type: 'line', source: 'road-d', filter: ['==', ['geometry-type'], 'LineString'], paint: { 'line-color': ['get', 'col'], 'line-width': 4, 'line-dasharray': [2, 1.5] } });
+  // drawn on the ground, UNDER the 3D buildings (never across them)
+  m.addLayer({ id: 'road-d-line', type: 'line', source: 'road-d', filter: ['==', ['geometry-type'], 'LineString'], layout: { 'line-join': 'round', 'line-cap': 'round' }, paint: { 'line-color': ['get', 'col'], 'line-width': 5 } }, m.getLayer('p-parcel-fill') ? 'p-parcel-fill' : undefined);
   m.addLayer({ id: 'road-d-pt', type: 'circle', source: 'road-d', filter: ['==', ['geometry-type'], 'Point'], paint: { 'circle-color': ['get', 'col'], 'circle-radius': 6, 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } });
 }
 function v3dRoadFill(key, r) {
@@ -3601,7 +4528,8 @@ v3dDossierPopup = function (p, at) {
   const d = DOS.list.find(x => x.dossier_id === +p.did);
   if (!el || !d) return;
   el.insertAdjacentHTML('beforeend', '<div id="v3d-road" style="margin-top:6px;border-top:1px solid #e2e8f0;padding-top:5px;font-size:12px">⏳ Distance à la route…</div>');
-  v3dRoadFill('D' + d.dossier_id, { parcelle_geojson: typeof d.parcelle_geojson === 'string' ? d.parcelle_geojson : JSON.stringify(d.parcelle_geojson) });
+  v3dRoadFill('D' + d.dossier_id, { parcelle_geojson: typeof d.parcelle_geojson === 'string' ? d.parcelle_geojson : JSON.stringify(d.parcelle_geojson),
+    building_geom: d.batiment_geojson ? (typeof d.batiment_geojson === 'string' ? JSON.parse(d.batiment_geojson) : d.batiment_geojson) : null });
 };
 
 
@@ -4002,3 +4930,675 @@ loadBuildingPermit = async function () {
     else { focusOnPermit(r.__key); setDataStatus(`📍 Permis ${r.numero_permis} — ${holderOf(r)}`, 'ok'); setTimeout(() => setDataStatus(''), 5000); }
   }, 600);
 };
+
+
+// ---------- 22. Roads from the database (primary / secondary / tertiary) and distance to them ----------
+// The road layers imported from QGIS are read through the server (/api/roads). One small "🛣️ Routes"
+// panel (⋮ menu) shows or hides each class. In the details window and in the 3D card, the distance
+// from the building (or the parcel) to the nearest road is given for the classes you choose.
+// When no road table is found on the server, the OpenStreetMap measure of section 18 is kept.
+const RD = {
+  cls: {
+    primary:   { label: 'Routes primaires', one: 'Route primaire', core: '#f6c945', casing: '#7a5a00', w: 5.5, line: '#d49b00', minZ: 10 },
+    secondary: { label: 'Routes secondaires', one: 'Route secondaire', core: '#e5e7eb', casing: '#374151', w: 4,   line: '#4b5563', minZ: 12 },
+    tertiary:  { label: 'Routes tertiaires',  one: 'Route tertiaire',  core: '#ef4444', casing: '#ffffff', w: 2.4, line: '#dc2626', minZ: 14 }
+  },
+  info: null, layers: {}, last: {}, ctrl: {}, ctx: {}, err: {}, timer: null,
+  show: { primary: true, secondary: true, tertiary: false },        // drawn on the map
+  measure: { primary: true, secondary: true, tertiary: true },      // distances asked
+  from: 'bâtiment',
+  mode: 'car'                                                       // 'air' straight line, 'car' by the road, 'foot' on foot (paths)
+};
+try { const s = JSON.parse(localStorage.getItem('mbani-roads') || 'null'); if (s) { Object.assign(RD.show, s.show || {}); Object.assign(RD.measure, s.measure || {}); if (s.from) RD.from = s.from; if (s.mode && s.mode !== 'air') RD.mode = s.mode; } } catch (e) {}
+const rdSave = () => { try { localStorage.setItem('mbani-roads', JSON.stringify({ show: RD.show, measure: RD.measure, from: RD.from, mode: RD.mode })); } catch (e) {} };
+const RD_KEYS = Object.keys(RD.cls);
+const rdHas = (k) => !!(RD.info && RD.info.classes && RD.info.classes[k]);
+const rdAny = () => RD_KEYS.some(rdHas);
+
+// which road classes exist in the database (asked once)
+RD.ready = (window.SERVER_READY || Promise.resolve()).then(() => fetch(`${API_BASE}/api/roads/info`)).then(r => r.ok ? r.json() : null).catch(() => null).then(j => { RD.info = j; rdPanel(); rdLegend(); rdRefreshMap(); return j; });
+
+// ---- map layers: a road pane under the parcels, one canvas, casing + core line per class ----
+map.createPane('roads');
+map.getPane('roads').style.zIndex = 380;
+RD.renderer = L.canvas({ pane: 'roads', padding: 0.4 });
+const rdScale = () => { const z = map.getZoom(); return z >= 18 ? 1.5 : z >= 16 ? 1.15 : z >= 14 ? 1 : z >= 13 ? 0.7 : z >= 12 ? 0.5 : 0.35; };
+RD_KEYS.forEach(k => {
+  const c = RD.cls[k];
+  const casing = L.geoJSON(null, { pane: 'roads', renderer: RD.renderer, interactive: false,
+    style: () => ({ color: c.casing, weight: (c.w + 2.5) * rdScale(), opacity: k === 'tertiary' ? 0.8 : 0.9, lineCap: 'round', lineJoin: 'round' }) });
+  const core = L.geoJSON(null, { pane: 'roads', renderer: RD.renderer,
+    style: () => ({ color: c.core, weight: c.w * rdScale(), opacity: 1, lineCap: 'round', lineJoin: 'round' }),
+    onEachFeature: (f, l) => l.bindTooltip(`<b>${esc(f.properties.name || 'Sans nom')}</b><br><small>${c.one}</small>`, { sticky: true, direction: 'top', opacity: 0.95 }) });
+  RD.layers[k] = { casing, core, group: L.layerGroup([casing, core]) };
+});
+map.on('zoomend', () => RD_KEYS.forEach(k => { RD.layers[k].casing.setStyle(RD.layers[k].casing.options.style); RD.layers[k].core.setStyle(RD.layers[k].core.options.style); }));
+
+async function rdLoad(k) {
+  const c = RD.cls[k], L_ = RD.layers[k], z = Math.round(map.getZoom());
+  const on = RD.show[k] && rdHas(k) && z >= c.minZ;
+  if (!on) { if (map.hasLayer(L_.group)) map.removeLayer(L_.group); rdPanelState(); return; }
+  if (!map.hasLayer(L_.group)) L_.group.addTo(map);
+  const b = map.getBounds(), zb = z >= 17 ? 17 : z >= 15 ? 15 : z >= 13 ? 13 : z >= 11 ? 11 : 10;
+  if (RD.last[k] && RD.last[k].zb === zb && RD.last[k].b.contains(b)) { rdPanelState(); return; }   // already loaded
+  // the area asked is snapped to a grid: neighbouring views ask the SAME area, which the server keeps in memory
+  const gs = zb >= 17 ? 0.005 : zb >= 15 ? 0.01 : zb >= 13 ? 0.02 : 0.05, b0 = b.pad(0.25);
+  const sn = (v, up) => +((up ? Math.ceil(v / gs) : Math.floor(v / gs)) * gs).toFixed(4);
+  const pb = L.latLngBounds([sn(b0.getSouth()), sn(b0.getWest())], [sn(b0.getNorth(), true), sn(b0.getEast(), true)]);
+  try { RD.ctrl[k] && RD.ctrl[k].abort(); } catch (e) {}
+  RD.ctrl[k] = new AbortController();
+  try {
+    const res = await fetch(`${API_BASE}/api/roads?class=${k}&z=${zb}&minLng=${pb.getWest()}&minLat=${pb.getSouth()}&maxLng=${pb.getEast()}&maxLat=${pb.getNorth()}`, { signal: RD.ctrl[k].signal });
+    const gj = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((gj.details || gj.error || 'HTTP ' + res.status));
+    RD.err[k] = gj.features && !gj.features.length ? 'vide' : null;
+    L_.casing.clearLayers().addData(gj); L_.core.clearLayers().addData(gj);
+    RD.last[k] = { zb, b: pb };
+  } catch (e) { if (e.name !== 'AbortError') { RD.err[k] = e.message; console.warn('MBANI routes:', e.message); } }
+  rdPanelState();
+}
+function rdRefreshMap() { RD_KEYS.forEach(rdLoad); rd3dRefresh(); }
+map.on('moveend', () => { clearTimeout(RD.timer); RD.timer = setTimeout(rdRefreshMap, 250); });
+
+// ---- the "🛣️ Routes" panel (hidden until opened from the ⋮ menu) ----
+(function () {
+  const st = document.createElement('style');
+  st.textContent = `
+    .rd-panel { background: #fff; border-radius: 12px; box-shadow: var(--shadow); padding: 10px 12px 8px; width: 236px; font-size: 13px; display: none; }
+    .rd-panel.open { display: block; }
+    .rd-head { display: flex; align-items: center; justify-content: space-between; font-weight: 700; margin-bottom: 6px; }
+    .rd-head button { border: 0; background: #f1f5f9; border-radius: 8px; width: 26px; height: 26px; }
+    .rd-row { display: flex; align-items: center; gap: 8px; padding: 5px 4px; border-radius: 8px; cursor: pointer; user-select: none; }
+    .rd-row:hover { background: #f8fafc; }
+    .rd-row input { margin: 0; }
+    .rd-row.off { opacity: .45; cursor: default; }
+    .rd-sw { width: 30px; height: 8px; border-radius: 4px; flex: none; }
+    .rd-row small { margin-left: auto; color: #64748b; font-size: 11px; }
+    .rd-note { color: #64748b; font-size: 11.5px; margin: 6px 2px 0; line-height: 1.35; }
+    .rd-chips { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; margin: 2px 0 6px; }
+    .rd-chips span { font-size: 11.5px; color: #64748b; margin-right: 2px; }
+    .rd-chip { border: 1px solid #cbd5e1; background: #fff; border-radius: 999px; padding: 3px 9px; font-size: 12px; font-weight: 600; color: #475569; display: inline-flex; align-items: center; gap: 5px; }
+    .rd-chip i { width: 14px; height: 5px; border-radius: 3px; display: inline-block; }
+    .rd-chip.on { background: #0f172a; border-color: #0f172a; color: #fff; }
+    .rd-res { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; align-items: baseline; }
+    .rd-res b.v { font-size: 15px; }
+    .rd-res .zero { color: #b91c1c; }
+    @media (max-width: 768px) { .rd-panel { width: 214px; margin-top: 52px !important; } }
+    @media (min-width: 769px) { body.drawer-open .leaflet-left { left: min(780px, 62vw); } }`;
+  document.head.appendChild(st);
+})();
+RD.ctl = L.control({ position: 'topleft' });
+RD.ctl.onAdd = () => {
+  const d = L.DomUtil.create('div', 'rd-panel');
+  d.id = 'rd-panel';
+  L.DomEvent.disableClickPropagation(d); L.DomEvent.disableScrollPropagation(d);
+  return d;
+};
+RD.ctl.addTo(map);
+function rdPanel() {
+  const d = $('rd-panel'); if (!d) return;
+  if (!RD.info) { d.innerHTML = `<div class="rd-head">🛣️ Routes<button type="button" onclick="rdToggle(false)">✕</button></div><div class="rd-note">Serveur injoignable ou ancien server.js (il faut la version 41).</div>`; return; }
+  d.innerHTML = `<div class="rd-head">🛣️ Routes<button type="button" title="Fermer" onclick="rdToggle(false)">✕</button></div>` +
+    RD_KEYS.map(k => { const c = RD.cls[k], has = rdHas(k);
+      return `<label class="rd-row${has ? '' : ' off'}" data-k="${k}"><input type="checkbox" ${RD.show[k] && has ? 'checked' : ''} ${has ? '' : 'disabled'} onchange="rdShow('${k}', this.checked)">
+        <span class="rd-sw" style="background:${c.core};box-shadow:0 0 0 1.5px ${c.casing}"></span>${c.label}<small></small></label>`; }).join('') +
+    `<div id="rd-err" class="rd-note" style="display:none;color:#b91c1c;word-break:break-word"></div><div class="rd-note">${rdAny() ? (RD.info.limited_to && !/aucune/.test(RD.info.limited_to) ? 'Routes de la ville de Yaoundé seulement. ' : '') + 'Survolez une route pour voir son nom. Les tertiaires apparaissent en zoomant.' : 'Aucune table de routes trouvée dans la base : ' + esc((RD.info && RD.info.message) || '')}</div>`;
+  rdPanelState();
+}
+function rdPanelState() {
+  const z = map.getZoom();
+  RD_KEYS.forEach(k => {
+    const s = document.querySelector(`#rd-panel .rd-row[data-k="${k}"] small`); if (!s) return;
+    const err = RD.show[k] && RD.err[k];
+    s.textContent = !rdHas(k) ? 'absente' : RD.show[k] && z < RD.cls[k].minZ ? `zoom ≥ ${RD.cls[k].minZ}` : err === 'vide' ? 'aucune ici' : err ? '⚠️ erreur' : '';
+    s.title = err && err !== 'vide' ? err : '';
+    s.style.color = err && err !== 'vide' ? '#b91c1c' : '';
+    const note = $('rd-err');
+    if (note) { const e = RD_KEYS.map(x => RD.show[x] && RD.err[x] && RD.err[x] !== 'vide' ? `${RD.cls[x].label} : ${RD.err[x]}` : '').filter(Boolean); note.textContent = e.join(' — '); note.style.display = e.length ? 'block' : 'none'; }
+  });
+}
+function rdShow(k, on) { RD.show[k] = on; rdSave(); rdLegend(); rdLoad(k); rd3dRefresh(); }
+function rdToggle(open) {
+  const d = $('rd-panel'); if (!d) return;
+  d.classList.toggle('open', open === undefined ? !d.classList.contains('open') : open);
+  $('fab-roads') && $('fab-roads').classList.toggle('active', d.classList.contains('open'));
+}
+(function () {
+  const menu = document.querySelector('.tools-menu');
+  if (!menu || $('fab-roads')) return;
+  const b = document.createElement('button'); b.id = 'fab-roads'; b.type = 'button'; b.innerHTML = '<span>🛣️</span>Routes';
+  b.addEventListener('click', () => { document.querySelector('.fabs').classList.remove('open'); rdToggle(); });
+  menu.insertBefore(b, menu.querySelector('[data-print]'));
+})();
+// legend: a "Routes" group only for the classes shown (also printed with the map)
+function rdLegend() {
+  const card = $('legend-card'); if (!card) return;
+  card.querySelectorAll('.rd-lg').forEach(e => e.remove());
+  const ks = RD_KEYS.filter(k => RD.show[k] && rdHas(k));
+  if (!ks.length) return;
+  card.insertAdjacentHTML('beforeend', `<h4 class="rd-lg">Routes</h4>` + ks.map(k => `<div class="lg rd-lg"><span class="sw" style="height:6px;background:${RD.cls[k].core};box-shadow:0 0 0 1.5px ${RD.cls[k].casing}"></span>${RD.cls[k].one}</div>`).join(''));
+}
+
+// ---- roads in the 3D view (same choice as the 2D map) ----
+async function rd3dRefresh() {
+  const m = V3D && V3D.map; if (!m || !V3D.open || !m.isStyleLoaded || !m.getLayer('p-parcel-fill')) return;
+  const z = m.getZoom() + 1, b = m.getBounds();
+  const ks = RD_KEYS.filter(k => RD.show[k] && rdHas(k) && z >= RD.cls[k].minZ);
+  const feats = [];
+  await Promise.all(ks.map(async k => {
+    try {
+      const r = await fetch(`${API_BASE}/api/roads?class=${k}&z=${Math.round(z)}&minLng=${b.getWest()}&minLat=${b.getSouth()}&maxLng=${b.getEast()}&maxLat=${b.getNorth()}`);
+      if (r.ok) (await r.json()).features.forEach(f => feats.push(f));
+    } catch (e) {}
+  }));
+  const data = { type: 'FeatureCollection', features: feats };
+  if (m.getSource('roads3d')) { m.getSource('roads3d').setData(data); return; }
+  m.addSource('roads3d', { type: 'geojson', data });
+  const pick = (p) => ['match', ['get', 'cls'], 'primary', RD.cls.primary[p], 'secondary', RD.cls.secondary[p], RD.cls.tertiary[p]];
+  const wid = (f) => ['interpolate', ['linear'], ['zoom'], 11, ['*', f * 0.5, ['match', ['get', 'cls'], 'primary', 5.5, 'secondary', 4, 2.4]], 17, ['*', f * 1.4, ['match', ['get', 'cls'], 'primary', 5.5, 'secondary', 4, 2.4]]];
+  m.addLayer({ id: 'roads3d-casing', type: 'line', source: 'roads3d', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': pick('casing'), 'line-width': wid(1.5) } }, 'p-parcel-fill');
+  m.addLayer({ id: 'roads3d-core', type: 'line', source: 'roads3d', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': pick('core'), 'line-width': wid(1) } }, 'p-parcel-fill');
+}
+const _open3DNoRoads = open3D;
+open3D = async function (open) {
+  await _open3DNoRoads(open);
+  if (open && V3D.map && !V3D.roadsHooked) { V3D.roadsHooked = true; V3D.map.on('moveend', () => { clearTimeout(RD.t3); RD.t3 = setTimeout(rd3dRefresh, 350); }); }
+  if (open) rd3dRefresh();
+};
+
+// ---- distance from the building / parcel to the roads of the classes chosen ----
+const _roadDistanceOSM = roadDistance;
+function rdShapeGeom(r, from) {
+  const toMulti = (raw) => {
+    const polys = typeof v3dPolys === 'function' ? v3dPolys(raw) : [];
+    const coords = [];
+    polys.forEach(g => (g.type === 'Polygon' ? [g.coordinates] : g.coordinates).forEach(p => p && p[0] && coords.push(p)));
+    return coords.length ? { type: 'MultiPolygon', coordinates: coords } : null;
+  };
+  const bld = toMulti(r.building_geom);
+  const par = toMulti(r.parcel_geom || (r.parcelle_geojson && (typeof r.parcelle_geojson === 'string' ? JSON.parse(r.parcelle_geojson) : r.parcelle_geojson)));
+  const use = (from === 'parcelle' && par) || !bld ? 'parcelle' : 'bâtiment';
+  return { geom: use === 'parcelle' ? par : bld, from: use, both: !!(bld && par) };
+}
+roadDistance = async function (key, r) {
+  RD.ctx[key] = r;
+  await RD.ready;
+  if (!rdAny()) { const o = await _roadDistanceOSM(key, r); o.src = 'osm'; return o; }     // no road table: OpenStreetMap as before
+  const sh = rdShapeGeom(r, RD.from);
+  if (!sh.geom) throw new Error('pas de géométrie (bâtiment ou parcelle) pour mesurer');
+  const ck = key + '|' + sh.from;
+  if (!RD.cache) RD.cache = {};
+  if (!RD.cache[ck]) {
+    const res = await fetch(`${API_BASE}/api/roads/distance`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ geometry: sh.geom }) });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(j.error || 'HTTP ' + res.status);
+    const hits = RD_KEYS.filter(k => j.roads && j.roads[k] && j.roads[k].line).map(k => ({ cls: k, ...j.roads[k], p: j.roads[k].line[0], q: j.roads[k].line[j.roads[k].line.length - 1] }));
+    if (!hits.length) throw new Error('le serveur n\'a renvoyé aucune route (' + ((j.available || []).length ? 'tables : ' + j.available.join(', ') : 'tables des routes introuvables') + ')');
+    RD.cache[ck] = { src: 'db', from: sh.from, both: sh.both, hits };     // only a real result is kept
+  }
+  if (RD.mode !== 'air') await rdNetwork(RD.cache[ck], RD.mode);
+  const o = { ...RD.cache[ck], key, mode: RD.mode };
+  const sel = o.hits.filter(h => RD.measure[h.cls]);
+  o.near = sel.reduce((a, h) => (!a || h.d < a.d ? h : a), null);        // keeps the "see on the map" button of section 18
+  o.main = null;
+  ROAD.cache[key] = o;
+  return o;
+};
+// ---- distance BY THE ROAD NETWORK (not as the crow flies) ----
+// The road map of OpenStreetMap is followed with the free OSRM routing service (routing.openstreetmap.de):
+//  🚗 "par la route": the streets a car can use;  🚶 "à pied": also the paths and short cuts.
+// For each class, the closest roads of that class (sent by the server) are tried and the one reached by
+// the shortest route is kept. The route is drawn on the map. Without Internet, the straight line stays.
+const OSRM = {
+  car: [['https://routing.openstreetmap.de/routed-car', 'driving'], ['https://router.project-osrm.org', 'driving']],
+  foot: [['https://routing.openstreetmap.de/routed-foot', 'foot']]
+};
+async function osrm(url, ms = 12000) {
+  const ac = new AbortController(), t = setTimeout(() => ac.abort(), ms);
+  try {
+    const r = await fetch(url, { signal: ac.signal });
+    const txt = await r.text();
+    let j; try { j = JSON.parse(txt); } catch (e) { throw new Error(r.status === 429 ? 'service d\'itinéraire saturé, réessayez' : 'service d\'itinéraire indisponible (' + r.status + ')'); }
+    if (j.code !== 'Ok') throw new Error(j.message || j.code);
+    return j;
+  } finally { clearTimeout(t); }
+}
+// one route, trying the servers in turn
+async function osrmRoute(mode, a, b) {
+  const f = (p) => `${(+p[0]).toFixed(6)},${(+p[1]).toFixed(6)}`;
+  let last;
+  for (const [base, prof] of OSRM[mode] || OSRM.car) {
+    try { return await osrm(`${base}/route/v1/${prof}/${f(a)};${f(b)}?overview=full&geometries=geojson`); } catch (e) { last = e; }
+  }
+  throw last || new Error('service d\'itinéraire indisponible');
+}
+// ---- route on OUR OWN road layers (the roads drawn on the map), when the OSM service cannot answer ----
+// The roads around the building and the target are read from the database, joined into a network
+// (ends closer than ~2 m are joined) and the shortest path is found (Dijkstra). No straight line is drawn.
+const hav = (a, b) => { const R = 6371008.8, r = Math.PI / 180, dLa = (b[1] - a[1]) * r, dLo = (b[0] - a[0]) * r;
+  const x = Math.sin(dLa / 2) ** 2 + Math.cos(a[1] * r) * Math.cos(b[1] * r) * Math.sin(dLo / 2) ** 2; return 2 * R * Math.asin(Math.sqrt(x)); };
+async function ownGraph(a, b) {
+  const pad = Math.max(0.004, Math.abs(a[0] - b[0]) * 0.35, Math.abs(a[1] - b[1]) * 0.35);
+  const bb = { w: Math.min(a[0], b[0]) - pad, s: Math.min(a[1], b[1]) - pad, e: Math.max(a[0], b[0]) + pad, n: Math.max(a[1], b[1]) + pad };
+  const key = [bb.w, bb.s, bb.e, bb.n].map(v => v.toFixed(3)).join(',');
+  RD.graphs = RD.graphs || {};
+  if (RD.graphs[key]) return RD.graphs[key];
+  const feats = [];
+  await Promise.all(RD_KEYS.filter(rdHas).map(async k => {
+    try { const r = await fetch(`${API_BASE}/api/roads?class=${k}&z=17&minLng=${bb.w.toFixed(3)}&minLat=${bb.s.toFixed(3)}&maxLng=${bb.e.toFixed(3)}&maxLat=${bb.n.toFixed(3)}`); if (r.ok) (await r.json()).features.forEach(f => { f.cls = k; feats.push(f); }); } catch (e) {}
+  }));
+  const G = new Map(), P = new Map(), cell = 0.00002;            // ~2 m grid: road ends that nearly touch are joined
+  const id = (p) => { const k = Math.round(p[0] / cell) + ':' + Math.round(p[1] / cell); if (!P.has(k)) { P.set(k, p); G.set(k, []); } return k; };
+  const lines = (g) => !g ? [] : g.type === 'LineString' ? [g.coordinates] : g.type === 'MultiLineString' ? g.coordinates : [];
+  const L2 = {}, C = new Map();                                 // lines of each class, classes of each node
+  feats.forEach(f => lines(f.geometry).forEach(l => {
+    (L2[f.cls] = L2[f.cls] || []).push(l);
+    for (let i = 0; i < l.length; i++) { const u = id(l[i]); if (!C.has(u)) C.set(u, new Set()); C.get(u).add(f.cls);
+      if (i) { const v = id(l[i - 1]); if (u === v) continue; const w = hav(l[i - 1], l[i]); G.get(u).push([v, w]); G.get(v).push([u, w]); } }
+  }));
+  return (RD.graphs[key] = { G, P, L: L2, C, bb });
+}
+function ownNearest(g, p) { let best = null, bd = Infinity; g.P.forEach((q, k) => { const d = hav(p, q); if (d < bd) { bd = d; best = k; } }); return best && { k: best, d: bd }; }
+async function ownRoute(a, b, cls) {
+  const g = await ownGraph(a, b);
+  if (!g.P.size) return null;
+  const s = ownNearest(g, a), t0 = ownNearest(g, b);
+  if (!s || !t0) return null;
+  // with a class: the path ends at the first point where it reaches ANY road of that class
+  const isT = cls ? (k) => g.C.has(k) && g.C.get(k).has(cls) : (k) => k === t0.k;
+  let t = cls ? null : t0;
+  // Dijkstra with a small binary heap
+  const dist = new Map([[s.k, 0]]), prev = new Map(), H = [[0, s.k]];
+  const push = (x) => { H.push(x); let i = H.length - 1; while (i) { const p = (i - 1) >> 1; if (H[p][0] <= H[i][0]) break; [H[p], H[i]] = [H[i], H[p]]; i = p; } };
+  const pop = () => { const top = H[0], last = H.pop(); if (H.length) { H[0] = last; let i = 0; for (;;) { const l = 2 * i + 1, r = l + 1; let m = i; if (l < H.length && H[l][0] < H[m][0]) m = l; if (r < H.length && H[r][0] < H[m][0]) m = r; if (m === i) break; [H[m], H[i]] = [H[i], H[m]]; i = m; } } return top; };
+  while (H.length) {
+    const [d, u] = pop();
+    if (d > (dist.get(u) ?? Infinity)) continue;
+    if (isT(u)) { t = { k: u, d: 0 }; break; }
+    if (d > (dist.get(u) ?? Infinity)) continue;
+    for (const [v, w] of g.G.get(u)) { const nd = d + w; if (nd < (dist.get(v) ?? Infinity)) { dist.set(v, nd); prev.set(v, u); push([nd, v]); } }
+  }
+  if (!t || !dist.has(t.k)) return null;
+  const path = []; for (let u = t.k; u; u = prev.get(u)) { path.push(g.P.get(u)); if (u === s.k) break; }
+  path.reverse();
+  return { d: dist.get(t.k) + s.d + t.d, geom: path };
+}
+// a route stops where it FIRST touches a road of the class asked (it must not run along that road
+// to reach one particular point: that would add distance)
+function mxy(p, lat0) { return [p[0] * 111320 * Math.cos(lat0 * Math.PI / 180), p[1] * 110540]; }
+function distToLines(p, lines, lat0) {
+  const P = mxy(p, lat0); let best = { d: Infinity, q: null };
+  lines.forEach(l => { for (let i = 1; i < l.length; i++) {
+    const A = mxy(l[i - 1], lat0), B = mxy(l[i], lat0), dx = B[0] - A[0], dy = B[1] - A[1], L2 = dx * dx + dy * dy || 1;
+    const t = Math.max(0, Math.min(1, ((P[0] - A[0]) * dx + (P[1] - A[1]) * dy) / L2)), X = A[0] + t * dx, Y = A[1] + t * dy, d = Math.hypot(P[0] - X, P[1] - Y);
+    if (d < best.d) best = { d, q: [l[i - 1][0] + t * (l[i][0] - l[i - 1][0]), l[i - 1][1] + t * (l[i][1] - l[i - 1][1])] };
+  } });
+  return best;
+}
+function trimRoute(geom, lines, tol = 8) {
+  if (!geom || geom.length < 2 || !lines || !lines.length) return null;
+  const lat0 = geom[0][1];
+  for (let i = 0; i < geom.length; i++) {
+    const h = distToLines(geom[i], lines, lat0);
+    if (h.d <= tol) {
+      const g = geom.slice(0, i + 1); if (h.q) g.push(h.q);
+      let d = 0; for (let k = 1; k < g.length; k++) d += hav(g[k - 1], g[k]);
+      return { geom: g, d };
+    }
+  }
+  return null;
+}
+async function rdNetwork(c, mode) {
+  c.net = c.net || {};
+  if (c.net[mode]) return;
+  const res = {};
+  delete c.netErr;
+  await Promise.all(c.hits.map(async (h) => {
+    if (h.d < 0.5) { res[h.cls] = { d: 0, geom: null, name: h.name, from: h.p, at: h.q, air: 0 }; return; }      // the road touches it
+    // the 3 closest roads of this class are tried; the one reached by the shortest route is kept
+    const cands = (h.cands && h.cands.length ? h.cands : [{ d: h.d, name: h.name, from: h.p, at: h.q }]).slice(0, 3);
+    const o = cands[0].from;     // start: the point of the building / parcel nearest to the roads
+    const tries = await Promise.all(cands.map(x => osrmRoute(mode, o, x.at).then(rt => ({ x, rt })).catch(e => { c.netErr = e.name === 'AbortError' ? 'service d\'itinéraire trop lent' : e.message; return null; })));
+    let best = null;
+    tries.filter(Boolean).forEach(({ x, rt }) => {
+      const r0 = rt.routes[0], w = rt.waypoints;
+      // the short walks between the building and the street, and between the street and the road layer, are counted too
+      const d = r0.distance + (w[0].distance || 0) + (w[w.length - 1].distance || 0);
+      if (!best || d < best.d) best = { d, geom: r0.geometry.coordinates, name: x.name, from: o, at: x.at, air: x.d, via: (r0.legs[0] && r0.legs[0].summary) || '' };
+    });
+    if (best) {
+      // cut the route at its first contact with a road of this class
+      try {
+        const g = await ownGraph(o, best.at), tr = trimRoute(best.geom, g.L[h.cls]);
+        if (tr) { const w0 = hav(o, best.geom[0]); best = { ...best, d: tr.d + w0, geom: tr.geom, at: tr.geom[tr.geom.length - 1] }; }
+      } catch (e) { /* keep the whole route */ }
+    }
+    // the OSM service did not answer: route on the roads of the database itself, to the nearest road of the class
+    if (!best) {
+      const far = cands[cands.length - 1].at;
+      const own = await ownRoute(o, far, h.cls).catch(() => null);
+      if (own) best = { d: own.d, geom: own.geom, name: h.name, from: o, at: own.geom[own.geom.length - 1], air: h.d, via: '', own: true };
+    }
+    if (best) res[h.cls] = best;
+    else res[h.cls] = { none: true, air: h.d, name: h.name, from: h.p, at: h.q };
+  }));
+  if (Object.values(res).some(r => !r.none)) { c.net[mode] = res; delete c.netErr; }
+}
+function rdRetry(key) { Object.values(RD.cache || {}).forEach(c => { if (c.net) delete c.net[RD.mode]; }); rdRedraw(key); }
+function rdMode(key, m) { RD.mode = m; rdSave(); rdRedraw(key); }
+// the hit as shown: by the network when known, else straight
+const rdShown = (o, h) => {
+  const n = o.mode && o.mode !== 'air' && o.net && o.net[o.mode] && o.net[o.mode][h.cls];
+  if (n && n.none) return { ...h, air: h.d, net: false, none: true };
+  return n ? { ...h, d: n.d, name: n.name || h.name, geom: n.geom, p: n.from || h.p, q: n.at || h.q, air: h.d, net: true, via: n.via, own: n.own } : { ...h, net: false };
+};
+const _roadHTMLOSM = roadHTML;
+roadHTML = function (o, r, compact) {
+  if (!o || o.src !== 'db') return _roadHTMLOSM(o, r, compact);
+  const chip = (on, act, inner, title) => `<button type="button" class="rd-chip${on ? ' on' : ''}" title="${title || ''}" onclick="${act}">${inner}</button>`;
+  let html = `<div class="rd-chips"><span>Distance à :</span>` +
+    RD_KEYS.filter(rdHas).map(k => chip(RD.measure[k], `rdPick('${o.key}','${k}')`, `<i style="background:${RD.cls[k].line}"></i>${RD.cls[k].one.replace('Route ', '').replace(/^./, c => c.toUpperCase())}`, 'Afficher / masquer cette distance')).join('') + `</div>`;
+  if (o.both) html += `<div class="rd-chips"><span>Depuis :</span>` + chip(o.from === 'bâtiment', `rdFrom('${o.key}','bâtiment')`, '🏠 Bâtiment') + chip(o.from === 'parcelle', `rdFrom('${o.key}','parcelle')`, '▭ Parcelle') + `</div>`;
+  html += `<div class="rd-chips"><span>Itinéraire :</span>` + chip(o.mode === 'car', `rdMode('${o.key}','car')`, '🛣️ Par la route', 'En suivant les rues (voiture)') + chip(o.mode === 'foot', `rdMode('${o.key}','foot')`, '🚶 À pied', 'Rues, sentiers et raccourcis') + `</div>`;
+  const sel = o.hits.filter(h => RD.measure[h.cls]).map(h => rdShown(o, h)).sort((a, b) => a.d - b.d);
+  if (!RD_KEYS.some(k => RD.measure[k])) html += `<div class="doc-muted">Choisissez au moins un type de route.</div>`;
+  else if (!sel.length) html += `<div class="doc-muted">Aucune route de ce type dans la base.</div>`;
+  else html += `<div class="rd-res">` + sel.map(h => `<b style="color:${RD.cls[h.cls].line}">${RD.cls[h.cls].one}</b>
+      <span>${h.d < 0.5 ? `<b class="v zero">0 m</b> — la route touche le ${o.from}` : h.none ? `<small style="color:#b45309">aucun chemin trouvé par les routes</small>` : `<b class="v">${fmtDist(h.d)}</b>${h.net ? ` <small>${o.mode === 'foot' ? 'à pied' : 'par la route'}${h.own ? ' (réseau de la base)' : ''}</small>` : ''}`}${h.name ? ` · ${esc(h.name)}` : ''}${h.via ? ` <small>via ${esc(h.via)}</small>` : ''}</span>`).join('') + `</div>`;
+  if (o.mode !== 'air' && !(o.net && o.net[o.mode])) html += `<div class="doc-muted" style="color:#b45309">Itinéraire indisponible pour l'instant${o.netErr ? ' (' + esc(o.netErr) + ')' : ''} : distance en ligne droite indiquée, sans tracé. <a href="#" onclick="rdRetry('${o.key}'); return false;">Réessayer</a></div>`;
+  const need = parseFloat(r && r.retrait_minimal_m), decl = parseFloat(r && r.recul_voies_publiques);
+  if (!compact && sel.length && (need > 0 || decl > 0)) {
+    const n = sel.map(h => ({ ...h, d: h.net ? h.air : h.d })).sort((a, b) => a.d - b.d)[0];      // the setback is a straight distance
+    html += `<div style="margin-top:4px">${decl > 0 ? `Recul déclaré dans le permis : <b>${decl} m</b>. ` : ''}${need > 0 ? `Recul minimal exigé (certificat d'urbanisme) : <b>${need} m</b>.` : ''}</div>`;
+    if (need > 0) html += n.d >= need
+      ? `<div style="color:#15803d;font-weight:700">✔ Le ${o.from} est à plus de ${need} m de la ${RD.cls[n.cls].one.toLowerCase()} la plus proche.</div>`
+      : `<div style="color:#b91c1c;font-weight:700">⚠️ Le ${o.from} est à moins de ${need} m de la ${RD.cls[n.cls].one.toLowerCase()} : à vérifier sur le terrain.</div>`;
+  }
+  if (!compact) html += `<div class="doc-muted" style="font-size:11.5px;margin-top:3px">${o.mode === 'air' ? `Plus courte distance en ligne droite du ${o.from} à l'axe de la route (couches routes de la base, UTM 32N).` : `Chemin le plus court du ${o.from} jusqu'à la route, en suivant ${o.mode === 'foot' ? 'les rues et les sentiers (raccourcis)' : 'les rues'} d'OpenStreetMap (OSRM). Le recul réglementaire se contrôle, lui, en ligne droite.`}</div>`;
+  return html;
+};
+// re-draw the box(es) after a choice
+function rdRedraw(key) {
+  const r = RD.ctx[key]; if (!r) return;
+  roadDistance(key, r).then(o => {
+    if ($('road-box')) setHTML('road-box', roadHTML(o, r) + (o.near ? `<button class="btn-details" type="button" style="margin-top:6px" onclick="showRoadOnMap('${key}')">🗺️ Voir les distances sur la carte</button>` : ''));
+    if ($('v3d-road')) { setHTML('v3d-road', roadHTML(o, r, true)); v3dRoadLines(o); }
+    if (ROAD.layer.getLayers().length && ROAD.shown === key) drawRoadLines2D(o);
+  }).catch(e => { if ($('road-box')) setHTML('road-box', `<span style="color:#b91c1c">❌ ${esc(e.message)}</span>`); });
+}
+function rdPick(key, k) { RD.measure[k] = !RD.measure[k]; rdSave(); rdRedraw(key); }
+function rdFrom(key, f) { RD.from = f; rdSave(); rdRedraw(key); }
+
+// dashed lines from the building / parcel to each road chosen (2D), with the distance written on them
+const _drawRoadLines2DOSM = drawRoadLines2D;
+drawRoadLines2D = function (o) {
+  if (!o || o.src !== 'db') return _drawRoadLines2DOSM(o);
+  ROAD.shown = o.key;
+  ROAD.layer.clearLayers();
+  if (!map.hasLayer(ROAD.layer)) ROAD.layer.addTo(map);
+  const b = L.latLngBounds([]);
+  o.hits.filter(h => RD.measure[h.cls]).map(h => rdShown(o, h)).forEach(h => {
+    const c = RD.cls[h.cls], a = [h.p[1], h.p[0]], z = [h.q[1], h.q[0]];
+    if (h.geom && h.geom.length > 1) {
+      // the route followed: solid line on the streets, dotted links to the building and to the road
+      const ll = h.geom.map(p => [p[1], p[0]]);
+      L.polyline([a, ll[0]], { color: c.line, weight: 2.5, dashArray: '3 5' }).addTo(ROAD.layer);
+      L.polyline([ll[ll.length - 1], z], { color: c.line, weight: 2.5, dashArray: '3 5' }).addTo(ROAD.layer);
+      L.polyline(ll, { color: '#fff', weight: 8, opacity: 0.9 }).addTo(ROAD.layer);
+      L.polyline(ll, { color: c.line, weight: 5 }).addTo(ROAD.layer);
+      // label on the route itself, at a different place for each road type (they never cover each other)
+      const fi = { primary: 0.3, secondary: 0.55, tertiary: 0.8 }[h.cls] || 0.5, at = ll[Math.min(ll.length - 1, Math.floor(ll.length * fi))];
+      L.tooltip({ permanent: true, direction: 'right', offset: [8, 0], className: 'dist-label' }).setLatLng(at).setContent(`${c.one} : ${fmtDist(h.d)} ${o.mode === 'foot' ? 'à pied' : 'par la route'}`).addTo(ROAD.layer);
+      ll.forEach(p => b.extend(p));
+    } else if (o.mode !== 'air' && h.d >= 0.5) {
+      // no route known (yet): only the road reached is marked, no straight line across the buildings
+    } else {
+    L.polyline([a, z], { color: '#fff', weight: 7, opacity: 0.9 }).addTo(ROAD.layer);
+    L.polyline([a, z], { color: c.line, weight: 4, dashArray: '8 6' }).bindTooltip(`${c.one} : ${fmtDist(h.d)}`, { permanent: true, direction: 'center', className: 'dist-label' }).addTo(ROAD.layer);
+    }
+    L.circleMarker(z, { radius: 6, color: '#fff', weight: 2, fillColor: c.line, fillOpacity: 1 }).bindPopup(`<b>${c.one}</b><br>${esc(h.name || 'sans nom')}<br>${fmtDist(h.d)} depuis le ${o.from}`).addTo(ROAD.layer);
+    b.extend(a).extend(z);
+  });
+  if (b.isValid()) map.fitBounds(b, { padding: [70, 70], maxZoom: 19 });
+};
+const _v3dRoadLinesOSM = v3dRoadLines;
+v3dRoadLines = function (o) {
+  if (!o || o.src !== 'db') return _v3dRoadLinesOSM(o);
+  const m = V3D.map; if (!m) return;
+  const feats = [];
+  o.hits.filter(h => RD.measure[h.cls]).map(h => rdShown(o, h)).forEach(h => {
+    if (h.geom && h.geom.length > 1) feats.push({ type: 'Feature', properties: { col: RD.cls[h.cls].line }, geometry: { type: 'LineString', coordinates: [h.p, ...h.geom, h.q] } });
+    else if (o.mode === 'air' || h.d < 0.5) feats.push({ type: 'Feature', properties: { col: RD.cls[h.cls].line }, geometry: { type: 'LineString', coordinates: [h.p, h.q] } });
+    feats.push({ type: 'Feature', properties: { col: RD.cls[h.cls].line }, geometry: { type: 'Point', coordinates: h.q } });
+  });
+  const data = { type: 'FeatureCollection', features: feats };
+  if (m.getSource('road-d')) { m.getSource('road-d').setData(data); return; }
+  _v3dRoadLinesOSM(null);                                       // creates the source and its two layers
+  m.getSource('road-d') && m.getSource('road-d').setData(data);
+};
+// the 3D card: the compact text, with the same choices
+v3dRoadFill = function (key, r) {
+  if (!$('v3d-road')) return;
+  roadDistance(key, r).then(o => { if ($('v3d-road')) { setHTML('v3d-road', o.src === 'db' ? roadHTML(o, r, true) : roadHTML(o, r, true).replace(/<div class="doc-muted"[\s\S]*<\/div>$/, '')); v3dRoadLines(o); } })
+    .catch(e => { if ($('v3d-road')) setHTML('v3d-road', `<small style="color:#b91c1c">Distance à la route indisponible (${esc(e.message)})</small>`); });
+};
+
+// ======================================================================================
+// 23. SATELLITE IMAGES: the latest free images (Sentinel-2) and the dated past ones (Esri Wayback)
+// ======================================================================================
+// • Sentinel-2 (Copernicus, ESA): a new image every ~5 days, 10 m, free. The newest clear images over
+//   the map are found automatically (Microsoft Planetary Computer catalogue, no key needed).
+// • Esri Wayback: every version of the very sharp Esri images since 2014, with its date: to compare
+//   years and see when a house appeared.
+// • "Date de l'image": click on the map to know when the sharp Esri photo was taken, and by which satellite.
+const IMG = { s2: L.layerGroup(), wb: null, scenes: [], releases: [], open: false, opacity: 1, maxCloud: 20, sharpZoom: true,
+  auto: (() => { try { return localStorage.getItem('mbani-s2-auto') === '1'; } catch (e) { return false; } })() };
+const PC = 'https://planetarycomputer.microsoft.com/api';
+baseLayers['Esri Satellite (date connue)'] = tiles('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', 'Imagery © Esri, Maxar, Earthstar Geographics', { maxNativeZoom: 19 });
+layersCtl.addBaseLayer(baseLayers['Esri Satellite (date connue)'], 'Esri Satellite (date connue)');
+IMG.ctl = L.control({ position: 'topright' });
+IMG.ctl.onAdd = () => { const d = L.DomUtil.create('div', 'img-panel'); d.id = 'img-panel'; L.DomEvent.disableClickPropagation(d); L.DomEvent.disableScrollPropagation(d); return d; };
+IMG.ctl.addTo(map);
+const dmy = (s) => { const d = new Date(s); return isNaN(d) ? String(s) : d.toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric' }); };
+function imgPanel() {
+  const d = $('img-panel'); if (!d) return;
+  if (!IMG.open) { d.innerHTML = `<button type="button" class="img-btn" onclick="imgToggle(true)" title="Images satellite récentes et anciennes">🛰️ Images satellite</button>`; return; }
+  const sc = IMG.scenes, wb = IMG.releases;
+  d.innerHTML = `<div class="img-box">
+    <div class="rd-head">🛰️ Images satellite<button type="button" onclick="imgToggle(false)" title="Fermer">✕</button></div>
+    <div class="img-sec"><b>Récentes · Sentinel-2</b> <small>(gratuit, 10 m, tous les ~5 jours)</small>
+      ${IMG.s2err ? `<div class="rd-note" style="color:#b91c1c">${esc(IMG.s2err)}</div>` : ''}
+      ${sc.length || IMG.s2sel === 'cf' ? `<select id="img-s2" onchange="imgShowS2(this.value)"><option value="">— ne pas afficher —</option><option value="cf"${IMG.s2sel === 'cf' ? ' selected' : ''}>✨ Récente SANS NUAGES (3 derniers mois)</option>${IMG.s2sel === 'item' || IMG.s2sel === 'year' ? `<option selected>${esc(IMG.label || '')}</option>` : ''}${sc.map((x, i) => `<option value="${i}"${IMG.s2sel === i ? ' selected' : ''}>${dmy(x.date)} · nuages ${Math.round(x.cloud)} %${x.cloud < 20 ? ' ☀️' : x.cloud > 60 ? ' ☁️' : ''}</option>`).join('')}</select>`
+        : `<div class="rd-note">${IMG.s2busy ? '⏳ Recherche des dernières images…' : 'Aucune image chargée.'}</div>`}
+      <div class="img-row"><button type="button" class="btn-details" onclick="imgLoadS2(true)">🔄 Chercher les dernières images ici</button></div>
+      <label class="img-row">Nuages au plus <select onchange="IMG.maxCloud=+this.value;imgLoadS2(true)">${[5, 10, 20, 40, 80].map(v => `<option value="${v}"${IMG.maxCloud === v ? ' selected' : ''}>${v} %</option>`).join('')}</select></label>
+      <label class="img-row"><input type="checkbox" ${IMG.auto ? 'checked' : ''} onchange="imgAuto(this.checked)"> Afficher automatiquement la meilleure image récente</label>
+      <label class="img-row"><input type="checkbox" ${IMG.sharpZoom ? 'checked' : ''} onchange="IMG.sharpZoom=this.checked;imgZoomSwap()"> Image nette (Google / Esri) quand on zoome près des maisons</label>
+      <label class="img-row">Transparence <input type="range" min="20" max="100" value="${Math.round(IMG.opacity * 100)}" oninput="imgOpacity(this.value)"></label>
+      <div id="img-zoomnote" class="rd-note" style="display:none;color:#1d4ed8">🔎 Zoom proche : l'image nette est affichée. Dézoomez pour revoir Sentinel-2.</div>
+      <div class="rd-note">Une image Sentinel-2 couvre la ville entière mais à 10 m : on voit les nouveaux quartiers, routes et terrains dégagés, pas le détail d'une maison. Saison des pluies : choisissez une date ☀️.</div>
+    </div>
+    <div class="img-sec"><b>Meilleure image de chaque année</b> <small>(Sentinel-2, depuis 2017)</small>
+      <div class="img-row"><button type="button" class="btn-details" onclick="imgYearsPick()">📍 Choisir un endroit sur la carte</button></div>
+      <div id="img-years" class="rd-note">${IMG.yearsHTML || ''}</div>
+      <label class="img-row">Calcul « sans nuages » <select onchange="IMG.pix=this.value; if (IMG.s2sel === 'cf') imgCloudFree()"><option value="median"${IMG.pix !== 'first' ? ' selected' : ''}>médiane (efface les nuages)</option><option value="first"${IMG.pix === 'first' ? ' selected' : ''}>image la moins nuageuse d'abord</option></select></label>
+    </div>
+    <div class="img-sec"><b>Anciennes · Esri Wayback</b> <small>(très net, daté)</small>
+      ${wb.length ? `<select id="img-wb" onchange="imgShowWB(this.value)"><option value="">— image actuelle —</option>${wb.map(r => `<option value="${r.num}"${IMG.wbsel === r.num ? ' selected' : ''}>Version du ${dmy(r.date)}</option>`).join('')}</select>`
+        : `<div class="rd-note">${IMG.wbbusy ? '⏳ Chargement des versions…' : IMG.wberr ? esc(IMG.wberr) : ''}</div>`}
+      <div class="rd-note">Chaque version est la mosaïque Esri publiée à cette date ; changez de version pour voir l'évolution d'une parcelle.</div>
+    </div>
+    <div class="img-sec"><button type="button" class="btn-details" onclick="imgDatePick()">📅 Date de l'image : cliquer sur la carte</button>
+      <div id="img-date" class="rd-note">${IMG.dateHTML || ''}</div></div>
+  </div>`;
+}
+function imgToggle(open) { IMG.open = open; imgPanel(); if (open) { if (!IMG.scenes.length && !IMG.s2busy) imgLoadS2(false); if (!IMG.releases.length && !IMG.wbbusy) imgLoadWB(); } }
+function imgAuto(on) { IMG.auto = on; try { localStorage.setItem('mbani-s2-auto', on ? '1' : '0'); } catch (e) {} if (on) imgLoadS2(true); }
+function imgOpacity(v) { IMG.opacity = v / 100; IMG.s2.eachLayer(l => l.setOpacity(IMG.opacity)); if (IMG.wb) IMG.wb.setOpacity(IMG.opacity); }
+// newest Sentinel-2 scenes over the map view (last 4 months), grouped by day
+async function imgLoadS2(show) {
+  IMG.s2busy = true; IMG.s2err = ''; imgPanel();
+  try {
+    const b = map.getBounds(), c = map.getCenter();
+    const bbox = map.getZoom() < 10 ? [c.lng - 0.1, c.lat - 0.1, c.lng + 0.1, c.lat + 0.1] : [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
+    // the last 12 months, only images with little cloud (Yaoundé is often cloudy)
+    const end = new Date(), start = new Date(end - 365 * 864e5);
+    const r = await fetch(`${PC}/stac/v1/search`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+      collections: ['sentinel-2-l2a'], bbox, datetime: `${start.toISOString()}/${end.toISOString()}`, limit: 200,
+      query: { 'eo:cloud_cover': { lt: IMG.maxCloud } },
+      sortby: [{ field: 'properties.datetime', direction: 'desc' }] }) });
+    if (!r.ok) throw new Error('catalogue Sentinel-2 indisponible (' + r.status + ')');
+    const j = await r.json(), days = new Map();
+    (j.features || []).forEach(f => { const day = String(f.properties.datetime).slice(0, 10);
+      if (!days.has(day)) days.set(day, { date: day, cloud: 0, ids: [] });
+      const d = days.get(day); d.ids.push(f.id); d.cloud = Math.max(d.cloud, +f.properties['eo:cloud_cover'] || 0); });
+    IMG.scenes = [...days.values()].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 30);
+    if (!IMG.scenes.length) IMG.s2err = `Aucune image avec moins de ${IMG.maxCloud} % de nuages ces 12 derniers mois : augmentez le seuil.`;
+    // shown first: the newest image with almost no cloud (< 5 %), else the least cloudy of the 3 last months, else the newest
+    if (show && IMG.prefCF !== false) { IMG.s2busy = false; await imgCloudFree(); return; }
+    if (show && IMG.scenes.length) {
+      const recent = IMG.scenes.filter(x => new Date(x.date) > new Date(Date.now() - 92 * 864e5));
+      let i = IMG.scenes.findIndex(x => x.cloud < 5);
+      if (i < 0 || (recent.length && new Date(IMG.scenes[i].date) < new Date(Date.now() - 92 * 864e5))) {
+        const best = (recent.length ? recent : IMG.scenes).reduce((a, b) => (b.cloud < a.cloud ? b : a));
+        i = IMG.scenes.indexOf(best);
+      }
+      imgShowS2(String(i));
+    }
+  } catch (e) { IMG.s2err = '❌ ' + e.message; }
+  IMG.s2busy = false; imgPanel();
+}
+// Sentinel-2 is 10 m: close to the houses (zoom 16 and more) the sharp image is shown instead
+function imgZoomSwap() {
+  if (IMG.s2sel === null || IMG.s2sel === undefined) return;
+  const close = IMG.sharpZoom && map.getZoom() >= 16;
+  if (close && map.hasLayer(IMG.s2)) map.removeLayer(IMG.s2);
+  else if (!close && !map.hasLayer(IMG.s2)) IMG.s2.addTo(map);
+  const n = $('img-zoomnote'); if (n) n.style.display = close ? '' : 'none';
+}
+map.on('zoomend', imgZoomSwap);
+// ---- cloud-free images: for each pixel, the MEDIAN of all the images of the period (clouds and their
+// shadows change from one image to the next, the ground does not: they disappear). Done by the
+// Planetary Computer mosaic service, free, no key.
+const S2Q = 'collection=sentinel-2-l2a&assets=visual&asset_bidx=visual%7C1%2C2%2C3&nodata=0&format=png';
+function imgSetLayers(urls, label) {
+  IMG.s2.clearLayers();
+  urls.forEach(u => L.tileLayer(u, { maxZoom: 22, maxNativeZoom: 14, minZoom: 8, opacity: IMG.opacity, className: 's2-tiles', attribution: label + ' · Copernicus Sentinel-2 (ESA) via Microsoft Planetary Computer' }).addTo(IMG.s2));
+  if (!map.hasLayer(IMG.s2)) IMG.s2.addTo(map);
+  IMG.label = label; imgZoomSwap();
+}
+async function imgComposite(start, end, label, maxCloud = 60) {
+  const c = map.getCenter();
+  const bbox = [c.lng - 0.25, c.lat - 0.25, c.lng + 0.25, c.lat + 0.25];
+  const r = await fetch(`${PC}/data/v1/mosaic/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+    collections: ['sentinel-2-l2a'], bbox, datetime: `${start}/${end}`, query: { 'eo:cloud_cover': { lt: maxCloud } },
+    sortby: [{ field: 'eo:cloud_cover', direction: 'asc' }] }) });
+  if (!r.ok) throw new Error('service de mosaïque indisponible (' + r.status + ')');
+  const sid = (await r.json()).searchid;
+  const how = IMG.pix === 'first' ? '' : '&pixel_selection=median';
+  imgSetLayers([`${PC}/data/v1/mosaic/tiles/${sid}/WebMercatorQuad/{z}/{x}/{y}@1x?${S2Q}${how}`], label);
+}
+async function imgCloudFree() {
+  IMG.s2sel = 'cf'; IMG.s2err = ''; imgPanel();
+  const end = new Date(), start = new Date(end - 92 * 864e5);
+  try { await imgComposite(start.toISOString(), end.toISOString(), `Sans nuages : ${dmy(start)} → ${dmy(end)}`); }
+  catch (e) { IMG.s2err = '❌ ' + e.message; }
+  imgPanel();
+}
+// best image of each year at a place clicked (the least cloudy), and the cloud-free image of each year
+function imgYearsMsg(h) { IMG.yearsHTML = h; setHTML('img-years', h); }
+function imgYearsPick() {
+  imgYearsMsg('👆 Cliquez sur la carte, à l\'endroit à étudier…');
+  map.getContainer().style.cursor = 'crosshair';
+  map.once('click', async (e) => {
+    map.getContainer().style.cursor = '';
+    const p = e.latlng; IMG.yearAt = [p.lng, p.lat];
+    imgYearsMsg('⏳ Recherche de la meilleure image de chaque année…');
+    const y1 = new Date().getFullYear(), years = []; for (let y = y1; y >= 2017; y--) years.push(y);
+    const found = await Promise.all(years.map(async y => {
+      try {
+        const r = await fetch(`${PC}/stac/v1/search`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+          collections: ['sentinel-2-l2a'], intersects: { type: 'Point', coordinates: [p.lng, p.lat] }, datetime: `${y}-01-01T00:00:00Z/${y}-12-31T23:59:59Z`,
+          sortby: [{ field: 'eo:cloud_cover', direction: 'asc' }], limit: 1 }) });
+        const f = ((await r.json()).features || [])[0];
+        return f && { y, id: f.id, date: String(f.properties.datetime).slice(0, 10), cloud: +f.properties['eo:cloud_cover'] || 0 };
+      } catch (err) { return null; }
+    }));
+    IMG.years = found.filter(Boolean);
+    imgYearsMsg(IMG.years.length ? `<table class="bh-tab"><thead><tr><th>Année</th><th>Image la plus claire</th><th>Sans nuages</th></tr></thead><tbody>${IMG.years.map(x => `<tr>
+        <td><b>${x.y}</b></td>
+        <td><a href="#" onclick="imgShowItem('${x.id}', '${x.date}', ${x.cloud}); return false;">${dmy(x.date)}</a> <small>${x.cloud < 1 ? '☀️ 0 %' : Math.round(x.cloud) + ' %'}</small></td>
+        <td><a href="#" onclick="imgYearComposite(${x.y}); return false;">✨ ${x.y}</a></td></tr>`).join('')}</tbody></table>
+        <div class="rd-note">« Sans nuages » : médiane de toutes les images de l'année (nuages et ombres effacés).</div>` : 'Aucune image trouvée ici.');
+  });
+}
+function imgShowItem(id, date, cloud) {
+  IMG.s2sel = 'item';
+  imgSetLayers([`${PC}/data/v1/item/tiles/WebMercatorQuad/{z}/{x}/{y}@1x?item=${encodeURIComponent(id)}&${S2Q}`], `Sentinel-2 du ${dmy(date)} (nuages ${Math.round(cloud)} %)`);
+  imgPanel();
+}
+async function imgYearComposite(y) {
+  IMG.s2sel = 'year'; imgPanel();
+  try { await imgComposite(`${y}-01-01T00:00:00Z`, `${y}-12-31T23:59:59Z`, `Sans nuages ${y}`, 40); } catch (e) { IMG.s2err = '❌ ' + e.message; }
+  imgPanel();
+}
+function imgShowS2(v) {
+  if (v === 'cf') { imgCloudFree(); return; }
+  IMG.s2.clearLayers();
+  if (v === '' || v === undefined) { IMG.s2sel = null; if (map.hasLayer(IMG.s2)) map.removeLayer(IMG.s2); imgPanel(); return; }
+  const x = IMG.scenes[+v]; if (!x) return;
+  IMG.s2sel = +v; IMG.label = `Sentinel-2 du ${dmy(x.date)}`;
+  x.ids.forEach(id => L.tileLayer(`${PC}/data/v1/item/tiles/WebMercatorQuad/{z}/{x}/{y}@1x?collection=sentinel-2-l2a&item=${encodeURIComponent(id)}&assets=visual&asset_bidx=visual%7C1%2C2%2C3&nodata=0&format=png`,
+    { maxZoom: 22, maxNativeZoom: 14, minZoom: 8, opacity: IMG.opacity, className: 's2-tiles', attribution: `Sentinel-2 du ${dmy(x.date)} · Copernicus (ESA) via Microsoft Planetary Computer` }).addTo(IMG.s2));
+  if (!map.hasLayer(IMG.s2)) IMG.s2.addTo(map);
+  imgPanel(); imgZoomSwap();
+}
+// dated versions of the Esri images
+async function imgLoadWB() {
+  IMG.wbbusy = true; imgPanel();
+  try {
+    const r = await fetch('https://s3-us-west-2.amazonaws.com/config.maptiles.arcgis.com/waybackconfig.json');
+    const j = await r.json();
+    // the date is written in the title, e.g. "World Imagery (Wayback 2025-07-31)"
+    IMG.releases = Object.entries(j).map(([num, v]) => ({ num: +num, date: v.releaseDateLabel || ((String(v.itemTitle || '').match(/\d{4}-\d{2}-\d{2}/) || [])[0]), url: v.itemURL, meta: v.metadataLayerUrl }))
+      .filter(x => x.url && x.date).sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  } catch (e) { IMG.wberr = 'Versions Esri indisponibles (connexion ?)'; }
+  IMG.wbbusy = false; imgPanel();
+}
+function imgShowWB(v) {
+  if (IMG.wb) { map.removeLayer(IMG.wb); IMG.wb = null; }
+  IMG.wbsel = v ? +v : null;
+  const r = IMG.releases.find(x => x.num === +v);
+  if (r) {
+    IMG.wb = L.tileLayer(r.url.replace('{level}', '{z}').replace('{row}', '{y}').replace('{col}', '{x}'), { maxZoom: 22, maxNativeZoom: 19, opacity: IMG.opacity, attribution: `Esri World Imagery, version du ${dmy(r.date)}` }).addTo(map);
+    IMG.wb.bringToFront();
+    if (map.hasLayer(IMG.s2)) IMG.s2.eachLayer(l => l.bringToFront());
+  }
+  imgPanel();
+}
+// when was the sharp Esri photo taken here? (metadata of the version shown, or of the newest one)
+function imgDateMsg(h) { IMG.dateHTML = h; setHTML('img-date', h); }
+function imgDatePick() {
+  imgDateMsg('👆 Cliquez sur la carte…');
+  map.getContainer().style.cursor = 'crosshair';
+  map.once('click', async (e) => {
+    map.getContainer().style.cursor = '';
+    const rel = IMG.releases.find(x => x.num === IMG.wbsel) || IMG.releases[0];
+    if (!rel || !rel.meta) { imgDateMsg('Versions Esri pas encore chargées : réessayez.'); return; }
+    imgDateMsg('⏳ Recherche de la date…');
+    try {
+      const b = map.getBounds(), sz = map.getSize();
+      const q = `${rel.meta}/identify?f=json&geometry=${e.latlng.lng},${e.latlng.lat}&geometryType=esriGeometryPoint&sr=4326&layers=all&tolerance=0&returnGeometry=false` +
+        `&mapExtent=${b.getWest()},${b.getSouth()},${b.getEast()},${b.getNorth()}&imageDisplay=${sz.x},${sz.y},96`;
+      const j = await (await fetch(q)).json();
+      const rs = (j.results || []).map(x => x.attributes || {}).filter(a => a.SRC_DATE2 || a.SRC_DATE);
+      if (!rs.length) { imgDateMsg('Date inconnue à cet endroit.'); return; }
+      const a = rs.sort((p, q2) => (parseFloat(p.SRC_RES) || 99) - (parseFloat(q2.SRC_RES) || 99))[0];
+      const raw = a.SRC_DATE2 || a.SRC_DATE, s = String(raw);
+      const when = /^\d{8}$/.test(s) ? `${s.slice(6, 8)}/${s.slice(4, 6)}/${s.slice(0, 4)}` : dmy(+raw || raw);
+      imgDateMsg(`📅 Photo prise le <b>${esc(when)}</b>${a.NICE_DESC || a.SRC_DESC ? ' · ' + esc(a.NICE_DESC || a.SRC_DESC) : ''}${a.SRC_RES ? ` · ${esc(String(a.SRC_RES))} m` : ''}<br><small>(image Esri ${IMG.wbsel ? 'version du ' + dmy(rel.date) : 'la plus récente'} ; Google ne publie pas ses dates)</small>`);
+    } catch (err) { imgDateMsg('❌ Date indisponible (connexion ?)'); }
+  });
+}
+imgPanel();
+if (IMG.auto) setTimeout(() => { IMG.open = false; imgLoadS2(true); }, 2500);
