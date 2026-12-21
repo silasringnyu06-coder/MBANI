@@ -3746,7 +3746,7 @@ const V3D_CSS = `
   #view3d.open { display: block; }
   #v3d-map { position: absolute; inset: 0; }
   #v3d-panel { position: absolute; top: 12px; left: 12px; z-index: 2; width: 270px; max-width: calc(100vw - 24px); background: rgba(255,255,255,.96);
-    border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,.35); padding: 12px 14px; font: 13px/1.35 system-ui, sans-serif; color: #0f172a; }
+    border-radius: 14px; box-shadow: 0 10px 30px rgba(0,0,0,.35); padding: 12px 14px; font: 13px/1.35 system-ui, sans-serif; color: #0f172a; max-height: calc(100vh - 90px); overflow-y: auto; }
   #v3d-panel h3 { margin: 0 0 2px; font-size: 15px; } #v3d-panel .sub { color: #64748b; font-size: 12px; margin-bottom: 8px; }
   #v3d-panel .seg { display: flex; gap: 4px; margin: 6px 0; } #v3d-panel .seg button { flex: 1; border: 1px solid #cbd5e1; background: #fff; border-radius: 8px; padding: 6px 4px; font-weight: 600; font-size: 12px; cursor: pointer; }
   #v3d-panel .seg button.on { background: #0f172a; color: #fff; border-color: #0f172a; }
@@ -3766,6 +3766,13 @@ const V3D_CSS = `
   #v3d-tools { position: absolute; right: 12px; bottom: 34px; z-index: 2; display: flex; flex-direction: column; gap: 6px; }
   #v3d-tools button { border: 0; background: rgba(255,255,255,.96); border-radius: 10px; padding: 9px 12px; font-weight: 700; cursor: pointer; box-shadow: 0 6px 18px rgba(0,0,0,.3); font-size: 13px; }
   #v3d-tools button.on { background: #0f172a; color: #fff; }
+  .v3d-dlb { width: 100%; margin: 8px 0 2px; border: 0; background: #1d4ed8; color: #fff; border-radius: 10px; padding: 9px; font-weight: 700; cursor: pointer; }
+  .v3d-dlb.on { background: #0f172a; }
+  #v3d-dl { border-top: 1px solid #e2e8f0; margin-top: 6px; padding-top: 6px; }
+  .v3d-dlgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+  .v3d-dlgrid button { border: 1px solid #cbd5e1; background: #fff; border-radius: 9px; padding: 6px 4px; cursor: pointer; display: flex; flex-direction: column; align-items: center; line-height: 1.2; }
+  .v3d-dlgrid button:hover { border-color: #1d4ed8; background: #eff6ff; } .v3d-dlgrid button small { color: #64748b; font-size: 10.5px; }
+  .v3d-dlgrid button.wide { grid-column: 1 / -1; }
   #v3d-msg { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%); color: #fff; font: 600 15px system-ui, sans-serif; z-index: 1; text-align: center; }
   .v3d-pop { font: 13px/1.4 system-ui, sans-serif; } .v3d-pop b.t { font-size: 14px; } .v3d-pop button { margin-top: 6px; border: 0; background: #0f172a; color: #fff; border-radius: 6px; padding: 5px 10px; cursor: pointer; }
   @media (max-width: 768px) {
@@ -3801,6 +3808,22 @@ function v3dSetup() {
         <label class="ck"><input type="checkbox" id="v3d-terrain"> Relief (collines de Yaoundé)</label>
         <label class="ck staff-only"><input type="checkbox" id="v3d-dos" checked> Dossiers déposés (en attente / refusés)</label>
         <div class="sub" style="margin:6px 0 0">Clic droit + glisser (ou 2 doigts) pour incliner et tourner.</div>
+        <button type="button" id="v3d-dl-btn" class="v3d-dlb">⬇️ Télécharger les bâtiments 3D</button>
+        <div id="v3d-dl" hidden>
+          <b>Quels bâtiments ?</b>
+          <div class="seg" id="v3d-dl-scope"><button type="button" data-s="all" class="on">Tous</button><button type="button" data-s="view">Dans la vue</button><button type="button" data-s="hits">Recherche</button></div>
+          <label class="ck"><input type="checkbox" id="v3d-dl-parcels" checked> Avec les parcelles</label>
+          <label class="ck staff-only"><input type="checkbox" id="v3d-dl-dos"> Avec les dossiers déposés</label>
+          <div class="sub" id="v3d-dl-n" style="margin:4px 0"></div>
+          <div class="v3d-dlgrid">
+            <button type="button" data-f="kml"><b>KML</b><small>Google Earth</small></button>
+            <button type="button" data-f="obj"><b>OBJ</b><small>Blender, SketchUp</small></button>
+            <button type="button" data-f="cityjson"><b>CityJSON</b><small>SIG 3D (LoD1)</small></button>
+            <button type="button" data-f="geojson"><b>GeoJSON</b><small>QGIS, ArcGIS</small></button>
+            <button type="button" data-f="png" class="wide"><b>🖼️ Image PNG</b><small>de la vue 3D actuelle</small></button>
+          </div>
+          <div class="sub" id="v3d-dl-st" style="margin:4px 0 0"></div>
+        </div>
       </div></div>
     <button id="v3d-close" type="button">✕ Fermer la 3D</button>
     <div id="v3d-tools"><button id="v3d-pitch" type="button" class="on">3D</button><button id="v3d-rotate" type="button">⟳ Tourner</button><button id="v3d-north" type="button">⬆ Nord</button></div>`;
@@ -3818,6 +3841,10 @@ function v3dSetup() {
   $('v3d-find').onsubmit = (e) => { e.preventDefault(); v3dSearch($('v3d-q').value); };
   $('v3d-q').oninput = (e) => { if (!e.target.value.trim()) v3dSearch(''); };
   $('v3d-dos').onchange = (e) => { V3D.dossiers = e.target.checked; v3dDossierVis(); };
+  $('v3d-dl-btn').onclick = () => { const d = $('v3d-dl'); d.hidden = !d.hidden; $('v3d-dl-btn').classList.toggle('on', !d.hidden); if (!d.hidden) v3dDlCount(); };
+  document.querySelectorAll('#v3d-dl-scope button').forEach(b => b.onclick = () => { V3D.dlScope = b.dataset.s; v3dSeg('v3d-dl-scope', b); v3dDlCount(); });
+  ['v3d-dl-parcels', 'v3d-dl-dos'].forEach(id => $(id).onchange = v3dDlCount);
+  document.querySelectorAll('.v3d-dlgrid button').forEach(b => b.onclick = () => v3dExport(b.dataset.f));
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && V3D.open) open3D(false); });
 }
 const v3dSeg = (id, b) => document.querySelectorAll(`#${id} button`).forEach(x => x.classList.toggle('on', x === b));
@@ -3989,6 +4016,204 @@ function v3dPaint() {
   m.setPaintProperty('p-bld', 'fill-extrusion-color', color);
   v3dLegend();
 }
+// ---- Download of the 3D buildings: KML (Google Earth), OBJ (Blender, SketchUp), CityJSON LoD1, GeoJSON, PNG ----
+// The buildings are block models (LoD1): footprint raised to the height of the permit (or levels x 3 m), on the ground (z = 0).
+// Names of holders go out only for the staff; a public visitor gets the permit number, the height and the place.
+function v3dDlItems() {
+  const scope = V3D.dlScope || 'all', withP = $('v3d-dl-parcels') && $('v3d-dl-parcels').checked;
+  const withD = isStaffUser() && $('v3d-dl-dos') && $('v3d-dl-dos').checked;
+  const src = v3dBuildData();
+  let keys = null;
+  if (scope === 'hits') keys = new Set((V3D.hits || []).map(h => h.key));
+  const inView = (f) => {
+    if (scope !== 'view' || !V3D.map) return true;
+    const b = V3D.map.getBounds(); let x = 0, y = 0, k = 0;
+    const walk = (c) => typeof c[0] === 'number' ? (x += c[0], y += c[1], k++) : c.forEach(walk);
+    walk(f.geometry.coordinates); return k && b.contains([x / k, y / k]);
+  };
+  const keep = (f) => (!keys || keys.has(f.properties.key)) && inView(f);
+  const out = [];
+  src.blds.features.filter(keep).forEach(f => out.push({ kind: 'bld', f, h: f.properties.h, col: f.properties.ok ? 'ok' : 'no' }));
+  if (withP) src.parcels.features.filter(keep).forEach(f => out.push({ kind: 'parcel', f, h: 0, col: 'parcel' }));
+  if (withD) src.dos.features.filter(keep).forEach(f => out.push(f.properties.kind === 'b'
+    ? { kind: 'dos', f, h: f.properties.h, col: f.properties.dec === 'Refusé' ? 'ref' : 'wait' }
+    : (withP ? { kind: 'parcel', f, h: 0, col: 'parcel' } : null)));
+  return out.filter(Boolean);
+}
+function v3dDlCount() {
+  const it = v3dDlItems(), b = it.filter(x => x.kind !== 'parcel').length, p = it.length - b;
+  setHTML('v3d-dl-n', (V3D.dlScope === 'hits' && !(V3D.hits || []).length) ? '⚠️ Faites d\'abord une recherche (case ci-dessus).'
+    : `${b} bâtiment(s)${p ? ` et ${p} parcelle(s)` : ''} à exporter.`);
+}
+// Info written in the files: no holder name for a public visitor
+function v3dDlProps(x) {
+  const p = x.f.properties, staff = isStaffUser();
+  const o = { type: x.kind === 'parcel' ? 'parcelle' : x.kind === 'dos' ? 'dossier' : 'batiment_permis', numero: p.num || '' };
+  if (x.kind !== 'parcel') Object.assign(o, { hauteur_m: +(+x.h).toFixed(1), niveaux: p.lv || null, hauteur_donnee: p.given === undefined ? null : !!p.given,
+    conformite: x.kind === 'bld' ? (p.ok ? 'conforme' : 'non conforme') : (p.dec || 'En attente'), quartier: p.q || '', arrondissement: p.arr || '' });
+  if (staff && p.holder) o.titulaire = p.holder;
+  return o;
+}
+// Outer rings of a feature, in WGS84 and in UTM 32N (anticlockwise, without the repeated last point)
+function v3dRings(f) {
+  const g = f.geometry, polys = g.type === 'Polygon' ? [g.coordinates] : g.coordinates;
+  return polys.map(pl => {
+    let r = pl[0].slice(); if (r.length > 1 && r[0][0] === r[r.length - 1][0] && r[0][1] === r[r.length - 1][1]) r.pop();
+    let u = r.map(c => toUTM(c[0], c[1])), a = 0;
+    u.forEach((p, i) => { const q = u[(i + 1) % u.length]; a += p[0] * q[1] - q[0] * p[1]; });
+    if (a < 0) { r = r.reverse(); u = u.reverse(); }
+    return { ll: r, utm: u };
+  }).filter(r => r.ll.length >= 3);
+}
+const V3D_COL = { ok: [34, 197, 94], no: [239, 68, 68], wait: [245, 158, 11], ref: [220, 38, 38], parcel: [0, 210, 255] };
+const V3D_COLNAME = { ok: 'Permis conforme', no: 'Permis non conforme', wait: 'Dossier en attente', ref: 'Dossier refusé', parcel: 'Parcelle' };
+function v3dSave(name, data, type) {
+  const blob = data instanceof Blob ? data : new Blob([data], { type });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+// Small ZIP writer (no compression), to give an OBJ with its colours (MTL) and a note in one file
+function v3dZip(files) {
+  const T = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; T[n] = c >>> 0; }
+  const crc = (b) => { let c = 0xFFFFFFFF; for (let i = 0; i < b.length; i++) c = T[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+  const enc = new TextEncoder(), parts = [], cen = []; let off = 0;
+  const d = new Date(), dt = ((d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)), dd = (((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate());
+  files.forEach(([name, text]) => {
+    const nm = enc.encode(name), data = enc.encode(text), c = crc(data);
+    const h = new DataView(new ArrayBuffer(30));
+    [[0, 0x04034b50, 4], [4, 20, 2], [6, 0x0800, 2], [8, 0, 2], [10, dt, 2], [12, dd, 2], [14, c, 4], [18, data.length, 4], [22, data.length, 4], [26, nm.length, 2], [28, 0, 2]]
+      .forEach(([o, v, n]) => n === 4 ? h.setUint32(o, v, true) : h.setUint16(o, v, true));
+    const ce = new DataView(new ArrayBuffer(46));
+    [[0, 0x02014b50, 4], [4, 20, 2], [6, 20, 2], [8, 0x0800, 2], [10, 0, 2], [12, dt, 2], [14, dd, 2], [16, c, 4], [20, data.length, 4], [24, data.length, 4], [28, nm.length, 2],
+      [30, 0, 2], [32, 0, 2], [34, 0, 2], [36, 0, 2], [38, 0, 4], [42, off, 4]].forEach(([o, v, n]) => n === 4 ? ce.setUint32(o, v, true) : ce.setUint16(o, v, true));
+    parts.push(h, nm, data); cen.push(ce, nm); off += 30 + nm.length + data.length;
+  });
+  const size = cen.reduce((s, x) => s + x.byteLength, 0), e = new DataView(new ArrayBuffer(22));
+  [[0, 0x06054b50, 4], [8, files.length, 2], [10, files.length, 2], [12, size, 4], [16, off, 4]].forEach(([o, v, n]) => n === 4 ? e.setUint32(o, v, true) : e.setUint16(o, v, true));
+  return new Blob([...parts, ...cen, e], { type: 'application/zip' });
+}
+
+function v3dKML(items) {
+  const x = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const abgr = (c, a) => [a, c[2], c[1], c[0]].map(v => v.toString(16).padStart(2, '0')).join('');
+  const styles = Object.entries(V3D_COL).map(([k, c]) => `<Style id="${k}"><LineStyle><color>${abgr(c, 255)}</color><width>${k === 'parcel' ? 2 : 1}</width></LineStyle><PolyStyle><color>${abgr(c, k === 'parcel' ? 70 : 220)}</color></PolyStyle></Style>`).join('');
+  const pm = items.map(it => {
+    const p = v3dDlProps(it), d = Object.entries(p).filter(([, v]) => v !== '' && v !== null).map(([k, v]) => `<Data name="${x(k)}"><value>${x(v)}</value></Data>`).join('');
+    const polys = v3dRings(it.f).map(r => {
+      const cs = r.ll.concat([r.ll[0]]).map(c => `${c[0].toFixed(7)},${c[1].toFixed(7)},${it.kind === 'parcel' ? 0 : (+it.h).toFixed(2)}`).join(' ');
+      return it.kind === 'parcel' ? `<Polygon><tessellate>1</tessellate><altitudeMode>clampToGround</altitudeMode><outerBoundaryIs><LinearRing><coordinates>${cs}</coordinates></LinearRing></outerBoundaryIs></Polygon>`
+        : `<Polygon><extrude>1</extrude><altitudeMode>relativeToGround</altitudeMode><outerBoundaryIs><LinearRing><coordinates>${cs}</coordinates></LinearRing></outerBoundaryIs></Polygon>`;
+    }).join('');
+    const nm = `${p.type === 'parcelle' ? 'Parcelle' : p.type === 'dossier' ? 'Dossier' : 'Permis'} ${p.numero}${p.hauteur_m ? ` — ${p.hauteur_m} m` : ''}`;
+    return `<Placemark><name>${x(nm)}</name><styleUrl>#${it.col}</styleUrl><ExtendedData>${d}</ExtendedData><MultiGeometry>${polys}</MultiGeometry></Placemark>`;
+  });
+  const fold = (k, t) => { const l = items.map((it, i) => it.kind === k ? pm[i] : '').join(''); return l ? `<Folder><name>${t}</name>${l}</Folder>` : ''; };
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>MBANI WebGIS — bâtiments 3D (${fmtDay(new Date())})</name>`
+    + `<description>Bâtiments des permis de construire de Yaoundé élevés à leur hauteur (LoD1). Source : MBANI WebGIS.</description>${styles}`
+    + fold('bld', 'Bâtiments des permis') + fold('dos', 'Dossiers déposés') + fold('parcel', 'Parcelles') + `</Document></kml>`;
+}
+
+// OBJ: local metres from an origin in UTM 32N (written in the note), Y = height (convention of Blender and most 3D viewers)
+function v3dOBJ(items) {
+  let mx = Infinity, my = Infinity;
+  items.forEach(it => v3dRings(it.f).forEach(r => r.utm.forEach(p => { mx = Math.min(mx, p[0]); my = Math.min(my, p[1]); })));
+  const ox = Math.floor(mx / 100) * 100, oy = Math.floor(my / 100) * 100;
+  const v = [], f = [], o = [`# MBANI WebGIS — bâtiments 3D (LoD1) — ${fmtDay(new Date())}`, `# Origine (0,0,0) = UTM 32N (EPSG:32632) X ${ox} m, Y ${oy} m ; axe Y = hauteur (m) ; axe -Z = nord`, 'mtllib batiments_3d.mtl'];
+  let n = 0;
+  const V = (x, y, h) => { v.push(`v ${(x - ox).toFixed(3)} ${(+h).toFixed(3)} ${(-(y - oy)).toFixed(3)}`); return ++n; };
+  items.forEach((it, i) => {
+    const p = v3dDlProps(it);
+    f.push(`o ${(p.type + '_' + (p.numero || i)).replace(/[^\w.-]+/g, '_')}_${i + 1}`, `usemtl ${it.col}`);
+    v3dRings(it.f).forEach(r => {
+      const h = it.kind === 'parcel' ? 0.05 : Math.max(0.1, +it.h);
+      const bot = r.utm.map(q => V(q[0], q[1], it.kind === 'parcel' ? 0.02 : 0)), top = r.utm.map(q => V(q[0], q[1], h));
+      f.push('f ' + top.join(' '));                                   // roof (seen from above)
+      if (it.kind === 'parcel') return;
+      f.push('f ' + bot.slice().reverse().join(' '));                 // floor
+      for (let k = 0; k < r.utm.length; k++) { const k2 = (k + 1) % r.utm.length; f.push(`f ${bot[k]} ${bot[k2]} ${top[k2]} ${top[k]}`); }   // walls
+    });
+  });
+  const mtl = Object.entries(V3D_COL).map(([k, c]) => `newmtl ${k}\n# ${V3D_COLNAME[k]}\nKd ${c.map(x => (x / 255).toFixed(3)).join(' ')}\nKa 0.1 0.1 0.1\nd ${k === 'parcel' ? 0.5 : 1}\nillum 1\n`).join('\n');
+  const note = `MBANI WebGIS — bâtiments 3D (LoD1)\r\nDate : ${fmtDay(new Date())}\r\n\r\nFichiers : batiments_3d.obj (géométrie) et batiments_3d.mtl (couleurs). Gardez-les dans le même dossier.\r\n`
+    + `Unités : mètres. Axe Y = hauteur ; axe X = est ; axe -Z = nord.\r\nOrigine (0,0,0) = WGS 84 / UTM zone 32N (EPSG:32632) : X = ${ox} m, Y = ${oy} m.\r\n`
+    + `Hauteur : hauteur du permis, ou niveaux x 3 m quand elle n'est pas donnée. Le sol est plat (z = 0) : le relief n'est pas inclus.\r\n\r\n`
+    + `Couleurs : vert = permis conforme ; rouge = non conforme ; orange = dossier en attente ; rouge foncé = dossier refusé ; bleu clair = parcelle.\r\n\r\n`
+    + `Ouvrir : Blender (Fichier > Importer > Wavefront .obj), SketchUp (Fichier > Importer, version Pro ou extension OBJ), Visionneuse 3D de Windows, MeshLab.\r\n`;
+  return v3dZip([['batiments_3d.obj', o.concat(v, f).join('\n') + '\n'], ['batiments_3d.mtl', mtl], ['LISEZ-MOI.txt', note]]);
+}
+
+// CityJSON 1.1, LoD1 solids in UTM 32N, coordinates in millimetres (transform)
+function v3dCityJSON(items) {
+  let mx = Infinity, my = Infinity;
+  items.forEach(it => v3dRings(it.f).forEach(r => r.utm.forEach(p => { mx = Math.min(mx, p[0]); my = Math.min(my, p[1]); })));
+  const tx = Math.floor(mx), ty = Math.floor(my), verts = [], idx = new Map(), objs = {};
+  const V = (x, y, z) => { const a = [Math.round((x - tx) * 1000), Math.round((y - ty) * 1000), Math.round(z * 1000)], k = a.join(','); if (!idx.has(k)) { idx.set(k, verts.length); verts.push(a); } return idx.get(k); };
+  items.forEach((it, i) => {
+    const p = v3dDlProps(it), id = `${p.type}_${String(p.numero || i).replace(/[^\w.-]+/g, '_')}_${i + 1}`;
+    const rings = v3dRings(it.f);
+    if (it.kind === 'parcel') {
+      objs[id] = { type: 'LandUse', attributes: p, geometry: [{ type: 'MultiSurface', lod: '1', boundaries: rings.map(r => [r.utm.map(q => V(q[0], q[1], 0))]) }] };
+      return;
+    }
+    const h = Math.max(0.1, +it.h);
+    const solids = rings.map(r => {
+      const b = r.utm.map(q => V(q[0], q[1], 0)), t = r.utm.map(q => V(q[0], q[1], h)), shell = [[b.slice().reverse()], [t]];
+      for (let k = 0; k < b.length; k++) { const k2 = (k + 1) % b.length; shell.push([[b[k], b[k2], t[k2], t[k]]]); }
+      return [shell];
+    });
+    objs[id] = { type: 'Building', attributes: { ...p, measuredHeight: +h.toFixed(2), storeysAboveGround: p.niveaux || undefined },
+      geometry: solids.length === 1 ? [{ type: 'Solid', lod: '1', boundaries: solids[0] }] : [{ type: 'MultiSolid', lod: '1', boundaries: solids }] };
+  });
+  return JSON.stringify({ type: 'CityJSON', version: '1.1', transform: { scale: [0.001, 0.001, 0.001], translate: [tx, ty, 0] },
+    metadata: { referenceSystem: 'https://www.opengis.net/def/crs/EPSG/0/32632', title: 'MBANI WebGIS — bâtiments des permis de construire, Yaoundé (LoD1)', referenceDate: new Date().toISOString().slice(0, 10) },
+    CityObjects: objs, vertices: verts });
+}
+
+function v3dGeoJSON(items) {
+  return JSON.stringify({ type: 'FeatureCollection', name: 'mbani_batiments_3d',
+    features: items.map(it => ({ type: 'Feature', properties: { ...v3dDlProps(it), base_m: 0, couleur: V3D_COLNAME[it.col] },
+      geometry: it.f.geometry })) });
+}
+
+// Image of the current 3D view, with a title band, the date and the north
+function v3dPNG() {
+  const m = V3D.map; if (!m) return;
+  setHTML('v3d-dl-st', '⏳ Capture de la vue…');
+  m.once('render', () => {
+    const src = m.getCanvas(), W = src.width, H = src.height, band = Math.round(H * 0.07), c = document.createElement('canvas');
+    c.width = W; c.height = H + band; const g = c.getContext('2d');
+    g.drawImage(src, 0, 0);
+    g.fillStyle = '#0f172a'; g.fillRect(0, H, W, band);
+    g.fillStyle = '#fff'; g.font = `700 ${Math.round(band * 0.36)}px system-ui, sans-serif`; g.textBaseline = 'middle';
+    g.fillText('MBANI WebGIS — Bâtiments des permis de construire en 3D, Yaoundé', band * 0.4, H + band / 2);
+    g.font = `${Math.round(band * 0.28)}px system-ui, sans-serif`; g.textAlign = 'right';
+    g.fillText(`${fmtDay(new Date())} · Imagerie © Google · © OpenStreetMap`, W - band * 0.4, H + band / 2);
+    const r = band * 0.55, cx = W - r * 1.6, cy = r * 1.6;                          // north arrow turned with the camera
+    g.save(); g.translate(cx, cy); g.fillStyle = 'rgba(255,255,255,.9)'; g.beginPath(); g.arc(0, 0, r, 0, 7); g.fill();
+    g.rotate(-m.getBearing() * Math.PI / 180); g.fillStyle = '#b91c1c'; g.beginPath(); g.moveTo(0, -r * 0.8); g.lineTo(r * 0.3, r * 0.3); g.lineTo(-r * 0.3, r * 0.3); g.fill();
+    g.fillStyle = '#0f172a'; g.textAlign = 'center'; g.font = `700 ${Math.round(r * 0.5)}px system-ui`; g.fillText('N', 0, r * 0.55); g.restore();
+    try { c.toBlob(b => { v3dSave(`mbani_vue_3d_${new Date().toISOString().slice(0, 10)}.png`, b); setHTML('v3d-dl-st', '<span style="color:#15803d">✅ Image enregistrée.</span>'); }, 'image/png'); }
+    catch (e) { setHTML('v3d-dl-st', '❌ Capture impossible : ' + esc(e.message)); }
+  });
+  m.triggerRepaint();
+}
+
+function v3dExport(fmt) {
+  if (fmt === 'png') return v3dPNG();
+  const items = v3dDlItems();
+  if (!items.some(x => x.kind !== 'parcel') && !items.length) { setHTML('v3d-dl-st', '<span style="color:#b91c1c">Rien à exporter : changez le choix « Quels bâtiments ? ».</span>'); return; }
+  const day = new Date().toISOString().slice(0, 10), base = `mbani_batiments_3d_${day}`;
+  try {
+    if (fmt === 'kml') v3dSave(base + '.kml', v3dKML(items), 'application/vnd.google-earth.kml+xml');
+    else if (fmt === 'obj') v3dSave(base + '_obj.zip', v3dOBJ(items));
+    else if (fmt === 'cityjson') v3dSave(base + '.city.json', v3dCityJSON(items), 'application/json');
+    else if (fmt === 'geojson') v3dSave(base + '.geojson', v3dGeoJSON(items), 'application/geo+json');
+    const tip = { kml: 'ouvrez-le dans Google Earth : les bâtiments s\'élèvent à leur hauteur.', obj: 'décompressez, puis importez le .obj dans Blender ou SketchUp.',
+      cityjson: 'ouvrez-le dans QGIS (extension CityJSON Loader) ou sur ninja.cityjson.org.', geojson: 'dans QGIS : Propriétés > Vue 3D > Extrusion = champ « hauteur_m ».' }[fmt];
+    setHTML('v3d-dl-st', `<span style="color:#15803d">✅ ${items.length} objet(s) exporté(s) — ${tip}</span>`);
+  } catch (e) { setHTML('v3d-dl-st', '❌ Export impossible : ' + esc(e.message)); }
+}
+
 function v3dLegend() {
   setHTML('v3d-legend', V3D.colorBy === 'height'
     ? '<div class="ramp"></div><div class="rampl"><span>3 m</span><span>9 m</span><span>15 m</span><span>30 m +</span></div>'
