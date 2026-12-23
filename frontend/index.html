@@ -497,7 +497,9 @@
   .wl-anthems { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; } .wl-lbl { width: 100%; margin: 0; font-size: 12.5px; color: #a7f3d0; font-weight: 700; }
   .wl-anthem { border: 1px solid rgba(252,209,22,.6); background: rgba(0,0,0,.25); color: #fef9c3; border-radius: 999px; padding: 8px 14px; font-size: 13px; font-weight: 600; display: inline-flex; gap: 8px; align-items: center; }
   .wl-anthem.on { background: #fcd116; color: #14532d; }
-  .wl-people { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 16px; }
+  .wl-people { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 16px; }
+  .wl-people .wl-person { flex-direction: column; text-align: center; padding: 12px 10px; gap: 7px; }
+  .wl-people .wl-person .wl-emb { width: 74px; height: 74px; }
   .wl-person { display: flex; gap: 10px; align-items: center; background: #fff; border-radius: 14px; padding: 9px 12px; color: #0f172a; }
   .wl-emb { width: 44px; height: 44px; border-radius: 50%; flex: none; display: grid; place-items: center; font-size: 21px; background: #fff; border: 3px solid #fcd116; box-shadow: 0 0 0 2px #007a5e; }
   .wl-emb { position: relative; overflow: hidden; }
@@ -589,6 +591,29 @@
     .mn-layout { grid-template-columns: 1fr; } .mn-mapbox { position: static; max-width: 220px; margin: 0 auto; } .wl-why { grid-template-columns: 1fr 1fr; }
     .wl-slide { padding: 6px 12px 16px; } .wl-top { padding: 8px 10px; } .wl-brand small { display: none; }
     .st-i { grid-template-columns: 40px 1fr; } .st-d { grid-column: 2; justify-self: start; }
+  }
+  /* ---- PHONES: text first, small map, three small portraits, compact header and buttons ---- */
+  @media (max-width: 640px) {
+    .wl-top { flex-wrap: wrap; gap: 6px 8px; padding: 8px 10px 6px; }
+    .wl-brand b { font-size: 14px; } .wl-brand .logo { width: 34px; height: 34px; font-size: 13px; }
+    .wl-top > div:last-child { margin-left: auto; }
+    .wl-steps { order: 3; width: 100%; margin: 0; overflow-x: auto; scrollbar-width: none; justify-content: space-between; }
+    .wl-steps::-webkit-scrollbar { display: none; }
+    .wl-steps button { flex: 1 0 auto; padding: 4px; }
+    #lang-sw { padding: 6px 9px; margin-right: 6px; font-size: 12px; } .lsw-long { display: none; }
+    .wl-skip { font-size: 11.5px; padding: 6px 9px; }
+    #lang-pick .lp-card { top: 56px; right: 8px; left: 8px; width: auto; } #lang-pick .lp-card::before { right: 120px; }
+    .wl-slide[data-s="0"] .wl-grid { display: flex; flex-direction: column-reverse; gap: 12px; }
+    .wl-slide[data-s="0"] .cm-map { max-width: 190px; }
+    .wl-slide[data-s="0"] .wl-cap { font-size: 11.5px; }
+    .wl-h1 { font-size: 20px; line-height: 1.25; }
+    .wl-facts { gap: 6px; } .wl-facts div { padding: 7px 9px; }
+    .wl-anthems { gap: 6px; } .wl-anthem { font-size: 12px; padding: 7px 10px; }
+    .wl-people { grid-template-columns: repeat(3, 1fr) !important; gap: 6px; }
+    .wl-people .wl-person { padding: 8px 4px; gap: 5px; border-radius: 12px; }
+    .wl-people .wl-person .wl-emb { width: 54px; height: 54px; }
+    .wl-people .wl-person b { font-size: 11px; line-height: 1.2; } .wl-people .wl-person small { font-size: 9.5px; }
+    .wl-nav { padding: 8px 10px 10px; } .wl-nav button { padding: 9px 16px; font-size: 13px; }
   }
   @media (prefers-reduced-motion: reduce) {
     .wl-slide { transition: none; } .wl-slide.on .ct-s, .wl-slide.on .ct-c { animation: none; } .ct-s:nth-child(5), .ct-c:nth-child(3) { opacity: 1; }
@@ -845,7 +870,7 @@
   /* the automatic translator works in the background: its bar and bubbles are hidden */
   .goog-te-banner-frame, .skiptranslate > iframe, #goog-gt-tt, .goog-te-balloon-frame, .VIpgJd-ZVi9od-ORHb-OEVmcd, .VIpgJd-ZVi9od-aZ2wEe-wOHMyf { display: none !important; }
   body { top: 0 !important; } font[style] { background: none !important; box-shadow: none !important; }
-  #gt-el { display: none; }
+  #gt-el { position: absolute; left: -9999px; top: 0; }
   .wl-lyr-btn { border: 1px solid rgba(255,255,255,.4); background: rgba(0,0,0,.25); color: #fff; border-radius: 999px; padding: 6px 11px; font-size: 12px; cursor: pointer; }
   .wl-lyrics { display: none; width: 100%; margin-top: 8px; background: rgba(0,0,0,.35); border-radius: 12px; padding: 10px 14px; white-space: pre-line; font-size: 13px; line-height: 1.55; max-height: 240px; overflow: auto; color: #fef9c3; }
   .wl-lyrics.open { display: block; }
@@ -1218,7 +1243,7 @@
 <div id="welcome" role="dialog" aria-label="Accueil">
   <div class="wl-flagband" aria-hidden="true"><i></i><i></i><i></i></div>
   <header class="wl-top">
-    <div class="wl-brand"><div class="logo">MB</div><div><b>MBANI WebGIS</b><small>Hôtel de Ville de Yaoundé · v83</small></div></div>
+    <div class="wl-brand"><div class="logo">MB</div><div><b>MBANI WebGIS</b><small>Hôtel de Ville de Yaoundé · v84</small></div></div>
     <nav class="wl-steps" id="wl-steps">
       <button type="button" data-go="0"><i>1</i><span>Le Cameroun</span></button>
       <button type="button" data-go="1"><i>2</i><span>Patrimoine</span></button>
@@ -1246,15 +1271,13 @@
           </div>
           <div class="wl-anthems">
             <p class="wl-lbl">🎵 Hymne national · National Anthem</p>
-            <button type="button" class="wl-anthem" data-audio="audio/hymne-fr.mp3"><b class="wl-lg" translate="no">FR</b> <span><i>« Ô Cameroun, berceau de nos ancêtres »</i></span></button>
-            <button type="button" class="wl-anthem" data-audio="audio/anthem-en.mp3"><b class="wl-lg" translate="no">EN</b> <span><i>“O Cameroon, Cradle of our Forefathers”</i></span></button>
-            <span style="flex-basis:100%;height:0"></span>
-            <button type="button" class="wl-lyr-btn" data-lyr="audio/hymne-fr.txt" translate="no">📜 Paroles (FR)</button>
-            <button type="button" class="wl-lyr-btn" data-lyr="audio/anthem-en.txt" translate="no">📜 Lyrics (EN)</button>
+            <button type="button" class="wl-anthem" data-audio="audio/hymne-fr.mp3" data-lyr="audio/hymne-fr.txt"><b class="wl-lg" translate="no">FR</b> <span><i>« Ô Cameroun, berceau de nos ancêtres »</i></span></button>
+            <button type="button" class="wl-anthem" data-audio="audio/anthem-en.mp3" data-lyr="audio/anthem-en.txt"><b class="wl-lg" translate="no">EN</b> <span><i>“O Cameroon, Cradle of our Forefathers”</i></span></button>
             <div class="wl-lyrics" id="wl-lyrics" translate="no"></div>
           </div>
           <div class="wl-people">
             <div class="wl-person"><span class="wl-emb"><img class="wl-photo" src="images/president.jpg" alt="S.E. Paul BIYA" onerror="this.remove()">🇨🇲</span><div><b>S.E. Paul BIYA</b><small>Président de la République du Cameroun</small></div></div>
+            <div class="wl-person"><span class="wl-emb"><img class="wl-photo" src="images/ministre.jpg" alt="Célestine KETCHA COURTÈS" onerror="this.remove()">🏗️</span><div><b>Célestine KETCHA COURTÈS</b><small>Ministre de l'Habitat et du Développement Urbain</small></div></div>
             <div class="wl-person"><span class="wl-emb"><img class="wl-photo" src="images/maire.jpg" alt="Luc MESSI ATANGANA" onerror="this.remove()">🏛️</span><div><b>Luc MESSI ATANGANA</b><small>Maire de la Ville de Yaoundé</small></div></div>
           </div>
         </div>
@@ -1471,13 +1494,14 @@
         W.querySelectorAll('.wl-anthem').forEach(function (x) { x.classList.remove('on'); });
         if (playing === b) { player.pause(); playing = null; return; }
         player.src = b.getAttribute('data-audio');
-        player.play().then(function () { b.classList.add('on'); playing = b; })
-          .catch(function () { playing = null; b.querySelector('span').innerHTML = 'Ajoutez le fichier <i>' + b.getAttribute('data-audio') + '</i>'; });
+        b.classList.add('on'); playing = b;
+        player.play().catch(function () { /* no sound file: the text alone is shown */ });
       });
     });
     player.onended = function () { W.querySelectorAll('.wl-anthem').forEach(function (x) { x.classList.remove('on'); }); playing = null; };
   })();
 </script>
+<script src="lang-en.js?v=1"></script>
 <script>
   // ---- LANGUAGE: French (the language of the application) or English (automatic translation of every text,
   // including the messages that appear later). The choice is kept on this browser. Names, numbers and
@@ -1489,9 +1513,47 @@
       document.cookie = 'googtrans=' + (v || '') + '; path=/' + exp;
       try { var d = location.hostname.split('.').slice(-2).join('.'); if (d.indexOf('.') > 0) document.cookie = 'googtrans=' + (v || '') + '; path=/; domain=.' + d + exp; } catch (e) {}
     }
+    // 1. the interface's own English dictionary (lang-en.js): works without Internet, on every text that appears
+    function norm(s) { return s.replace(/\s+/g, ' ').trim(); }
+    var D = {};
+    function dict() { var src = window.MBANI_EN || {}; Object.keys(src).forEach(function (k) { D[norm(k)] = src[k]; }); }
+    function trNode(n) {
+      var p = n.parentNode; if (!p || /^(SCRIPT|STYLE|TEXTAREA)$/.test(p.nodeName) || (p.closest && p.closest('[translate="no"]'))) return;
+      var raw = n.nodeValue, k = norm(raw); if (!k) return;
+      var v = D[k]; if (v && v !== k) n.nodeValue = raw.replace(raw.trim(), v);
+    }
+    function trEl(el) {
+      if (el.closest && el.closest('[translate="no"]')) return;
+      ['placeholder', 'title', 'aria-label'].forEach(function (a) { var v = el.getAttribute && el.getAttribute(a); if (v && D[norm(v)] && D[norm(v)] !== norm(v)) el.setAttribute(a, D[norm(v)]); });
+    }
+    function trAll(root) {
+      if (!root) return;
+      if (root.nodeType === 3) return trNode(root);
+      if (root.nodeType !== 1) return;
+      trEl(root);
+      var w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT), n; while ((n = w.nextNode())) trNode(n);
+      root.querySelectorAll('[placeholder],[title],[aria-label]').forEach(trEl);
+    }
+    function startDict() {
+      dict(); trAll(document.body);
+      var queue = [], busy = false;
+      new MutationObserver(function (ms) {
+        ms.forEach(function (m) { if (m.type === 'characterData') queue.push(m.target); else m.addedNodes.forEach(function (x) { queue.push(x); }); });
+        if (busy) return; busy = true;
+        requestAnimationFrame(function () { var q = queue; queue = []; busy = false; q.forEach(trAll); });
+      }).observe(document.body, { childList: true, subtree: true, characterData: true });
+    }
+    // 2. the automatic translator (Google) for the texts that are not in the dictionary, when Internet is there
     function loadTranslator() {
       if (window.google && window.google.translate) return;
-      window.gtInit = function () { new google.translate.TranslateElement({ pageLanguage: 'fr', includedLanguages: 'en,fr', autoDisplay: false }, 'gt-el'); };
+      window.gtInit = function () {
+        new google.translate.TranslateElement({ pageLanguage: 'fr', includedLanguages: 'en,fr', autoDisplay: false }, 'gt-el');
+        var tries = 0, t = setInterval(function () {          // choose English in the translator's hidden list
+          var c = document.querySelector('#gt-el select.goog-te-combo');
+          if (c && c.options.length > 1) { c.value = 'en'; c.dispatchEvent(new Event('change')); clearInterval(t); }
+          else if (++tries > 40) clearInterval(t);
+        }, 250);
+      };
       var s = document.createElement('script'); s.src = 'https://translate.google.com/translate_a/element.js?cb=gtInit';
       s.onerror = function () { console.warn('MBANI : traduction anglaise indisponible (pas d\'Internet ?)'); };
       document.head.appendChild(s);
@@ -1500,9 +1562,9 @@
       var was = (function () { try { return localStorage.getItem(KEY); } catch (e) { return null; } })();
       try { localStorage.setItem(KEY, l); } catch (e) {}
       document.getElementById('lang-pick').classList.remove('open');
-      if (l === 'en') { cookie('/fr/en'); document.documentElement.lang = 'en'; if (was === 'fr' || (window.google && window.google.translate)) location.reload(); else loadTranslator(); }
-      else { cookie(''); document.documentElement.lang = 'fr'; if (was === 'en') location.reload(); }
-      var sw = document.getElementById('lang-sw'); if (sw) sw.textContent = '🌐 ' + (l === 'en' ? 'EN' : 'FR') + ' · Langue / Language ▾';
+      if (l === 'en') { if (was === 'en') return; cookie('/fr/en'); location.reload(); }
+      else { cookie(''); if (was === 'en') location.reload(); }
+      var sw = document.getElementById('lang-sw'); if (sw) sw.innerHTML = '🌐 ' + (l === 'en' ? 'EN' : 'FR') + '<span class="lsw-long"> · Langue / Language</span> ▾';
     };
     window.mbaniLangPick = function () {
       var c = null; try { c = localStorage.getItem(KEY) || 'fr'; } catch (e) { c = 'fr'; }
@@ -1511,32 +1573,32 @@
     };
     document.addEventListener('keydown', function (e) { if (e.key === 'Escape') document.getElementById('lang-pick').classList.remove('open'); });
     var cur = null; try { cur = localStorage.getItem(KEY); } catch (e) {}
-    if (cur === 'en') { cookie('/fr/en'); document.documentElement.lang = 'en'; loadTranslator(); }
+    if (cur === 'en') { cookie('/fr/en'); document.documentElement.lang = 'en'; if (document.body) startDict(); else document.addEventListener('DOMContentLoaded', startDict); loadTranslator(); }
     else if (cur === 'fr') cookie('');
     // first visit: French (the language of the application); the choice is offered by the button at the top right
     // quick switch on the welcome pages
     var sw = document.createElement('button'); sw.id = 'lang-sw'; sw.type = 'button'; sw.setAttribute('translate', 'no');
     sw.textContent = cur === 'en' ? '🌐 FR' : '🌐 EN';
     sw.onclick = function () { mbaniLangPick(); };
-    sw.innerHTML = '🌐 ' + (cur === 'en' ? 'EN' : 'FR') + ' · Langue / Language ▾';
+    sw.innerHTML = '🌐 ' + (cur === 'en' ? 'EN' : 'FR') + '<span class="lsw-long"> · Langue / Language</span> ▾';
     var sk = document.querySelector('#welcome .wl-skip');
     if (sk) { var box = document.createElement('div'); box.style.cssText = 'display:flex;align-items:center;gap:0;flex-shrink:0'; sk.parentNode.insertBefore(box, sk); box.appendChild(sw); box.appendChild(sk); } else { var w = document.getElementById('welcome'); if (w) w.appendChild(sw); }
   })();
-  // ---- ANTHEM in writing: the official text is read from the files audio/hymne-fr.txt and audio/anthem-en.txt
+  // ---- ANTHEM: a click on an anthem shows its text (files audio/hymne-fr.txt and audio/anthem-en.txt), a second click hides it
   (function () {
     var box = document.getElementById('wl-lyrics'), open = null;
-    document.querySelectorAll('.wl-lyr-btn').forEach(function (b) {
+    document.querySelectorAll('.wl-anthem[data-lyr]').forEach(function (b) {
       b.addEventListener('click', function () {
         var f = b.getAttribute('data-lyr');
         if (open === f) { box.classList.remove('open'); open = null; return; }
-        open = f; box.classList.add('open'); box.textContent = '…';
+        open = f;
         fetch(f, { cache: 'no-cache' }).then(function (r) { if (!r.ok) throw 0; return r.text(); })
-          .then(function (t) { box.textContent = t.trim(); })
-          .catch(function () { box.innerHTML = 'Ajoutez le texte officiel dans le fichier <i>' + f + '</i> (texte simple, UTF-8, une ligne par vers).'; });
+          .then(function (t) { if (open !== f) return; box.textContent = t.trim(); box.classList.add('open'); })
+          .catch(function () { box.classList.remove('open'); });
       });
     });
   })();
 </script>
-<script src="app.js?v=79"></script>
+<script src="app.js?v=80"></script>
 </body>
 </html>
