@@ -1284,7 +1284,7 @@ async function openDossier(id) {
           <button class="btn-details" type="button" onclick="gpsDossierPoint()">📡 Ma position GPS</button>`}
         ${d.lat ? `<button class="btn-details" type="button" onclick="zoomDossier()">🔎 Voir sur la carte</button>` : ''}</div>
         <div class="dos-bornes">
-          <label>▭ Bornes de la parcelle (une borne par ligne)
+          <label>▭ Bornes de la parcelle (une borne par ligne) <small style="font-weight:400;color:#64748b">— ou laissez vide et utilisez 📷 le plan scanné</small>
             <textarea id="df-coords" rows="6" spellcheck="false"${ro ? ' disabled' : ''} placeholder="X  Y en mètres (UTM 32N, ou 33N : converti automatiquement), une borne par ligne, ex. :&#10;776100.7  425449.9&#10;776125.3  425452.1&#10;776122.8  425430.6&#10;776098.4  425428.0&#10;&#10;ou latitude, longitude : 3.845485, 11.486030&#10;Plusieurs polygones : une ligne vide entre eux (le WKT de QGIS est accepté)">${esc(plotToText(d.parcelle_geojson))}</textarea></label>
           ${ro ? (d.parcelle_geojson ? '<button class="btn-details" type="button" onclick="traceDossierPlot(true, true)">📐 Voir la parcelle, le bâtiment et l\'analyse</button>' : '')
                : ''}
@@ -1770,7 +1770,7 @@ function bhOpen() {
 function bhRender() {
   const box = $('bh-box'); if (!box) return;
   const R = bhParcel();
-  if (!R) { box.innerHTML = `<div class="bh-note">Entrez d'abord les bornes de la parcelle (au moins 3), puis rouvrez cet outil.</div>`; return; }
+  if (!R) { box.innerHTML = `<div class="bh-note">Cet outil part des bornes de la parcelle (au moins 3). Sans coordonnées, utilisez plutôt 📷 <b>Lire le bâtiment sur le plan scanné</b> : il cale le plan sur la carte et trace la parcelle et le bâtiment.</div>`; return; }
   if (BH.ring >= R.length) BH.ring = 0;
   const P = R[BH.ring], n = P.pts.length, lab = (i) => `B${i + 1}–B${(i + 1) % n + 1}`;
   const sides = P.pts.map((_, i) => bhSide(P, i));
@@ -1851,9 +1851,10 @@ function scParcelBornes() {
   return rings.flatMap((r, i) => r.map((p, j) => ({ lab: (rings.length > 1 ? `P${i + 1}-` : '') + 'B' + (j + 1), xy: p.xy })));
 }
 function scOpen() {
-  const B = scParcelBornes();
-  if (!B || B.length < 3) { const o = $('bh-box'); if (o) { o.classList.add('open'); o.innerHTML = '<div class="bh-note" style="color:#b91c1c">Entrez d\'abord les bornes de la parcelle (au moins 3), dans l\'ordre du plan.</div>'; } return; }
-  Object.assign(SC, { bornes: B, clicks: [], ctl: [], bld: [[]], step: 1, k: 0, T: null, inv: null, fixed: '' });
+  // With the bornes typed in the form, the scan is fitted on them. Without them (free mode), the scan is fitted on
+  // points whose position is typed from the plan or clicked on the satellite map, then the parcel is read on the scan.
+  const B = scParcelBornes(), free = !B || B.length < 3;
+  Object.assign(SC, { free, keep: new Set(), wrote: false, liveB: false, bornes: free ? [] : B, clicks: [], ctl: [], bld: [[]], par: [], pend: null, step: 1, k: 0, T: null, inv: null, fixed: '' });
   let m = $('sc-modal');
   if (!m) {
     m = document.createElement('div'); m.id = 'sc-modal';
@@ -1894,7 +1895,7 @@ async function scLoad(f) {
       src = await new Promise((ok, ko) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => ko(new Error('image illisible')); i.src = URL.createObjectURL(f); });
     }
     SC.img = src; SC.w = src.width || src.naturalWidth; SC.h = src.height || src.naturalHeight;
-    Object.assign(SC, { clicks: [], ctl: [], bld: [[]], step: 1, k: 0, T: null, inv: null, fixed: '' });
+    Object.assign(SC, { clicks: [], ctl: [], bld: [[]], par: [], pend: null, step: 1, k: 0, T: null, inv: null, fixed: '' });
     scFit(); scUI();
   } catch (e) { setHTML('sc-help', '❌ ' + esc(e.message)); }
 }
@@ -1904,7 +1905,7 @@ function scRotate() {
   const g = c.getContext('2d'); g.translate(SC.h, 0); g.rotate(Math.PI / 2); g.drawImage(SC.img, 0, 0);
   // points already clicked turn with the scan
   const rot = (p) => [SC.h - p[1], p[0]];
-  SC.clicks.forEach(c => { c.px = rot(c.px); }); SC.bld = SC.bld.map(r => r.map(p => { const q = rot(p); if (p.u) { q.u = p.u; q.how = p.how; } return q; }));
+  SC.clicks.forEach(c => { c.px = rot(c.px); }); SC.par = (SC.par || []).map(rot); SC.bld = SC.bld.map(r => r.map(p => { const q = rot(p); if (p.u) { q.u = p.u; q.how = p.how; } return q; }));
   SC.img = c; [SC.w, SC.h] = [c.width, c.height]; scSolve(); scFit();
 }
 function scFit() {
@@ -1923,7 +1924,7 @@ function scZoom(f, x, y) {
 function scDown(e) { e.target.setPointerCapture(e.pointerId); SC.ptr.set(e.pointerId, { x: e.offsetX, y: e.offsetY, x0: e.offsetX, y0: e.offsetY }); SC.moved = false; if (SC.ptr.size === 2) SC.pinch = null; }
 function scMove(e) {
   const p = SC.ptr.get(e.pointerId);
-  if (!p) { if (SC.step === 2 && SC.T && e.pointerType === 'mouse') { SC.hover = [(e.offsetX - SC.ox) / SC.s, (e.offsetY - SC.oy) / SC.s]; scDraw(); } return; }
+  if (!p) { if ((SC.step === 2 || SC.step === 'P') && SC.T && e.pointerType === 'mouse') { SC.hover = [(e.offsetX - SC.ox) / SC.s, (e.offsetY - SC.oy) / SC.s]; scDraw(); } return; }
   if (SC.ptr.size === 2) {
     const [a, b] = [...SC.ptr.values()]; p.x = e.offsetX; p.y = e.offsetY;
     const d = Math.hypot(a.x - b.x, a.y - b.y);
@@ -1939,6 +1940,12 @@ function scUp(e) {
   if (!p || SC.moved || !SC.img || SC.ptr.size) return;
   const px = [(e.offsetX - SC.ox) / SC.s, (e.offsetY - SC.oy) / SC.s];
   if (px[0] < 0 || px[1] < 0 || px[0] > SC.w || px[1] > SC.h) return;
+  if (SC.step === 1 && SC.free) {                       // free mode: a control point, then its position
+    if (SC.pend !== null) return;
+    SC.clicks.push({ px, xy: null, lab: 'P' + (SC.clicks.length + 1) }); SC.pend = SC.clicks.length - 1;
+    scUI(); scDraw(); setTimeout(() => { const i = $('sc-px'); if (i) i.focus(); }, 0); return;
+  }
+  if (SC.step === 'P') { SC.par.push(px); scUI(); scDraw(); return; }
   if (SC.step === 1) {
     if (SC.k >= SC.bornes.length) return;
     SC.clicks.push({ px, j: SC.k }); scNext(); scSolve();
@@ -1951,7 +1958,11 @@ function scSkip() { scNext(); if (SC.k >= SC.bornes.length && SC.T && SC.T.rms <
 function scUndo() {
   if (SC.step === 2) {
     const r = SC.bld[SC.bld.length - 1];
-    if (r.length) r.pop(); else if (SC.bld.length > 1) SC.bld.pop(); else SC.step = 1;
+    if (r.length) r.pop(); else if (SC.bld.length > 1) SC.bld.pop(); else SC.step = SC.free ? 'P' : 1;
+  } else if (SC.step === 'P') {
+    if (SC.par.length) SC.par.pop(); else SC.step = 1;
+  } else if (SC.free) {
+    if (SC.pend !== null) scDropPend(true); else { SC.clicks.pop(); scSolve(); }
   } else {
     const c = SC.clicks.pop(); if (c) SC.k = c.j; scSolve();
   }
@@ -2033,8 +2044,42 @@ function scMatch() {
   go();
   return best && { ...best, second };
 }
+// ROBUST matching (replaces the trial of every order, which stopped after 60 000 tries: with 11 bornes and
+// 9 clicks there are 20 million orders, so the right one was often never tried). Two clicks and two bornes
+// give a transform (rotation + scale, the scan being a drawing at scale); every pair is tried, the transform
+// that puts the MOST clicks on a borne (within tol) wins. Clicks that fall on no borne are set aside, and the
+// bornes whose typed coordinates do not fit the plan are named.
+function scRobust(C, B, tol) {
+  const z = C.map(p => [p[0], -p[1]]);                 // pixel rows go down, the north goes up
+  let best = null;
+  for (let i = 0; i < z.length; i++) for (let j = i + 1; j < z.length; j++) {
+    const dz = [z[j][0] - z[i][0], z[j][1] - z[i][1]], n2 = dz[0] * dz[0] + dz[1] * dz[1];
+    if (n2 < 1) continue;
+    for (let a = 0; a < B.length; a++) for (let b = 0; b < B.length; b++) {
+      if (a === b) continue;
+      const dw = [B[b].xy[0] - B[a].xy[0], B[b].xy[1] - B[a].xy[1]];
+      const s0 = (dw[0] * dz[0] + dw[1] * dz[1]) / n2, s1 = (dw[1] * dz[0] - dw[0] * dz[1]) / n2;   // s = dw / dz (complex)
+      const tx = B[a].xy[0] - (s0 * z[i][0] - s1 * z[i][1]), ty = B[a].xy[1] - (s1 * z[i][0] + s0 * z[i][1]);
+      let inl = 0, e = 0; const pick = [], used = new Set();
+      z.forEach((p, k) => {
+        const X = s0 * p[0] - s1 * p[1] + tx, Y = s1 * p[0] + s0 * p[1] + ty;
+        let bj = -1, bd = Infinity;
+        B.forEach((q, m) => { if (used.has(m)) return; const d = Math.hypot(q.xy[0] - X, q.xy[1] - Y); if (d < bd) { bd = d; bj = m; } });
+        if (bd <= tol) { inl++; e += bd * bd; pick[k] = bj; used.add(bj); } else pick[k] = -1;
+      });
+      if (!best || inl > best.inl || (inl === best.inl && e < best.e)) best = { inl, e, pick };
+    }
+  }
+  return best;
+}
 function scSolve() {
-  SC.T = null; SC.inv = null; SC.ctl = []; SC.amb = false; SC.fixed = '';
+  SC.T = null; SC.inv = null; SC.ctl = []; SC.amb = false; SC.fixed = ''; SC.out = []; SC.badB = [];
+  if (SC.free) {
+    SC.ctl = SC.clicks.filter(c => c.xy).map(c => ({ lab: c.lab, xy: c.xy, px: c.px, src: c.src }));
+    if (SC.ctl.length < 3) return;
+    SC.amb = SC.ctl.length === 3;
+    return scFitAll(SC.ctl);
+  }
   if (SC.clicks.length < 3) return;
   // the bornes as the user named them; if another matching fits far better, a borne was clicked under
   // the wrong name: the better matching is used and the user is told
@@ -2042,16 +2087,40 @@ function scSolve() {
   const bx = SC.bornes.reduce((t, p) => t + p.xy[0], 0) / SC.bornes.length, by = SC.bornes.reduce((t, p) => t + p.xy[1], 0) / SC.bornes.length;
   const user = SC.clicks.map(c => c.j);
   const rUser = scSimRms(C.map(p => [p[0] - cx, p[1] - cy]), user.map(j => [SC.bornes[j].xy[0] - bx, SC.bornes[j].xy[1] - by]));
-  const m = scMatch();
-  let pick = user;
-  if (m && rUser > 0.4 && m.r < rUser * 0.5) {
-    pick = m.pick;
-    SC.fixed = SC.clicks.map((c, i) => c.j !== pick[i] ? `le point cliqué comme ${SC.bornes[c.j].lab} est ${SC.bornes[pick[i]].lab}` : '').filter(Boolean).join(', ');
+  let pick = user; SC.out = [];
+  if (rUser > 0.4) {
+    // size of the parcel -> tolerance (1 m, more for big parcels)
+    const xs = SC.bornes.map(b => b.xy[0]), ys = SC.bornes.map(b => b.xy[1]);
+    const tol = Math.max(1, 0.02 * Math.hypot(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)));
+    const m = scRobust(C, SC.bornes, tol);
+    if (m && m.inl >= 3) {
+      pick = m.pick;
+      SC.fixed = SC.clicks.map((c, i) => pick[i] >= 0 && c.j !== pick[i] ? `le point cliqué comme ${SC.bornes[c.j].lab} est ${SC.bornes[pick[i]].lab}` : '').filter(Boolean).join(', ');
+      SC.out = SC.clicks.map((c, i) => pick[i] < 0 ? i : -1).filter(i => i >= 0);
+    }
   }
-  SC.ctl = SC.clicks.map((c, i) => ({ ...SC.bornes[pick[i]], px: c.px }));
+  SC.ctl = SC.clicks.map((c, i) => pick[i] >= 0 ? { ...SC.bornes[pick[i]], px: c.px } : null).filter(Boolean);
+  if (SC.ctl.length < 3) { SC.ctl = SC.clicks.map((c, i) => ({ ...SC.bornes[user[i]], px: c.px })); SC.out = []; }
   // 3 bornes only: the check is weak -> ask for one more borne
-  SC.amb = SC.clicks.length === 3;
-  const pts = SC.ctl;
+  SC.amb = SC.ctl.length === 3;
+  scFitAll(SC.ctl);
+  // bornes whose TYPED coordinates do not fall where the plan draws them (typing error in the form)
+  SC.badB = [];
+  if (SC.inv && SC.T && SC.T.rms < 1.5) {
+    const ok = new Set(SC.ctl.map(c => c.lab));
+    SC.out.forEach(i => {
+      const c = SC.clicks[i], u = SC.T.T(c.px);
+      // the click is on a corner of the plan: the nearest borne by its NAME order is probably the one mistyped
+      // the name the point was clicked under, if that borne is not already used; else the nearest free borne
+      let bj = !ok.has(SC.bornes[c.j].lab) ? c.j : -1, bd = bj >= 0 ? Math.hypot(SC.bornes[bj].xy[0] - u[0], SC.bornes[bj].xy[1] - u[1]) : Infinity;
+      if (bj < 0) SC.bornes.forEach((b, m) => { if (ok.has(b.lab)) return; const d = Math.hypot(b.xy[0] - u[0], b.xy[1] - u[1]); if (d < bd) { bd = d; bj = m; } });
+      if (bj >= 0) ok.add(SC.bornes[bj].lab);
+      if (bj >= 0 && SC.keep && SC.keep.has(SC.bornes[bj].lab)) return;      // the user chose to keep what he typed
+      SC.badB.push({ click: i, at: u, bj, borne: bj >= 0 ? SC.bornes[bj].lab : null, typed: bj >= 0 ? SC.bornes[bj].xy : null, d: bd });
+    });
+  }
+}
+function scFitAll(pts) {
   const aff = scFitT(pts, false);
   let best = aff;
   // projective (phone photo taken at an angle) only with 5 bornes or more: with 4 it always fits exactly
@@ -2063,7 +2132,38 @@ function scSolve() {
 }
 const scUTM = (px) => px && px.u ? px.u : SC.T ? SC.T.T(px) : null;
 // parcel of the form in UTM, and the corner clicked moved to its best place (point keeps its metres in .u)
-const scParcelXY = () => parseBornes($('df-coords') ? $('df-coords').value : '').rings.map(r => r.map(p => p.xy));
+const scParcelXY = () => SC.free ? (SC.T && SC.par.length >= 3 ? [SC.par.map(p => SC.T.T(p))] : [])
+  : parseBornes($('df-coords') ? $('df-coords').value : '').rings.map(r => r.map(p => p.xy));
+// free mode: position of the point just clicked, typed (X Y in UTM 32N or 33N, or latitude, longitude) …
+function scSetXY() {
+  const x = ($('sc-px') || {}).value || '', y = ($('sc-py') || {}).value || '';
+  const p = readBorne(`${x.trim()} ${y.trim()}`) || readBorne(`${x.trim()}, ${y.trim()}`);
+  if (!p) { setHTML('sc-perr', 'Coordonnées illisibles ou hors de Yaoundé (ex. 776100.7 et 425449.9).'); return; }
+  scPutXY(p.xy, p.sys && p.sys !== '32N' ? p.sys : 'plan');
+}
+// … or taken on the satellite map: the scan is hidden, one click on the map, the scan comes back
+function scPickMap() {
+  const m = $('sc-modal'), dlg = $('dossiers-dialog'), lab = SC.clicks[SC.pend] ? SC.clicks[SC.pend].lab : '';
+  m.classList.remove('open'); if (dlg) dlg.classList.add('picking'); document.body.classList.add('picking-point');
+  setDataStatus(`📍 Cliquez sur la carte le même endroit que le point ${lab} du plan (zoomez sur l'image satellite). Échap pour revenir.`);
+  const back = () => { document.removeEventListener('keydown', esc1); if (dlg) dlg.classList.remove('picking'); document.body.classList.remove('picking-point'); setDataStatus(''); m.classList.add('open'); scFit(); };
+  const done = (e) => { back(); if (e && e.latlng) scPutXY(toUTM(e.latlng.lng, e.latlng.lat), 'carte'); else { scUI(); scDraw(); } };
+  const esc1 = (k) => { if (k.key === 'Escape') { map.off('click', done); done(null); } };
+  document.addEventListener('keydown', esc1);
+  map.once('click', done);
+  if (SC.T && SC.clicks[SC.pend]) { const u = SC.T.T(SC.clicks[SC.pend].px), ll = proj4('EPSG:32632', 'EPSG:4326', u); map.setView([ll[1], ll[0]], Math.max(map.getZoom(), 19)); }
+}
+function scPutXY(xy, src) {
+  const c = SC.clicks[SC.pend]; if (!c) return;
+  c.xy = xy; c.src = src; SC.pend = null; scSolve();
+  scUI(); scDraw();
+}
+function scDropPend(quiet) {
+  if (SC.pend === null) return;
+  SC.clicks.splice(SC.pend, 1); SC.pend = null;
+  SC.clicks.forEach((c, i) => { c.lab = 'P' + (i + 1); }); scSolve();
+  if (!quiet) { scUI(); scDraw(); }
+}
 function scSnapPx(px) {
   if (!SC.T) return px;
   const u = SC.T.T(px);
@@ -2074,26 +2174,85 @@ function scSnapPx(px) {
   const out = SC.inv.T(s.q); out.u = s.q; out.how = s.how;
   return out;
 }
+// The points read on the scan go into the boxes of the form as they are clicked (bornes, then building corners)
+function scLive() {
+  if (!SC.T) return;
+  const fmt = (u) => `${u[0].toFixed(2)}  ${u[1].toFixed(2)}`;
+  if (SC.free && $('df-coords')) $('df-coords').value = SC.par.map(p => fmt(SC.T.T(p))).join('\n');
+  const rings = SC.bld.filter(r => r.length).map(r => r.map(p => fmt(scUTM(p))).join('\n'));
+  if ($('df-bati') && (rings.length || SC.liveB)) { $('df-bati').value = rings.join('\n\n'); SC.liveB = true; }
+}
+// For a borne whose typed coordinates do not fit the plan, the user chooses: the position read on the
+// georeferenced plan (written in the form, in UTM 32N) or the coordinates he typed (kept as they are).
+function scBadChoose(k, which) {
+  const x = (SC.badB || [])[k]; if (!x || x.bj < 0) return;
+  if (which === 'plan') {
+    SC.bornes[x.bj] = { ...SC.bornes[x.bj], xy: [+x.at[0].toFixed(3), +x.at[1].toFixed(3)] };
+    scWriteBornes();
+  } else SC.keep.add(x.borne);
+  scSolve(); scUI(); scDraw();
+}
+function scBadAll(which) {
+  (SC.badB || []).slice().forEach(x => {
+    if (x.bj < 0) return;
+    if (which === 'plan') SC.bornes[x.bj] = { ...SC.bornes[x.bj], xy: [+x.at[0].toFixed(3), +x.at[1].toFixed(3)] };
+    else SC.keep.add(x.borne);
+  });
+  if (which === 'plan') scWriteBornes();
+  scSolve(); scUI(); scDraw();
+}
+// The bornes (with the corrected ones) written back in the form box, one per line, polygons separated by a blank line
+function scWriteBornes() {
+  const ta = $('df-coords'); if (!ta) return;
+  const groups = [];
+  SC.bornes.forEach(b => { const g = (b.lab.match(/^(P\d+)-/) || [, ''])[1]; let G = groups.find(x => x.g === g); if (!G) groups.push(G = { g, l: [] }); G.l.push(`${b.xy[0].toFixed(3)}  ${b.xy[1].toFixed(3)}`); });
+  ta.value = groups.map(G => G.l.join('\n')).join('\n\n');
+  SC.wrote = true;
+}
+// Lengths of the sides from the typed coordinates, to compare with the dimensions written on the plan
+function scSides() {
+  const B = SC.bornes; if (!B || B.length < 3) return '';
+  return B.map((b, i) => { const c = B[(i + 1) % B.length]; return `${b.lab}–${c.lab} ${fmtM(Math.hypot(c.xy[0] - b.xy[0], c.xy[1] - b.xy[1]).toFixed(2))} m`; }).join(' · ');
+}
 function scUI() {
+  scLive();
   const help = $('sc-help'), bar = $('sc-bar'); if (!help) return;
   const n = SC.clicks.length;
-  if (!SC.img) help.innerHTML = 'Ouvrez le scan ou la photo du plan de masse (image ou PDF). Il faut voir les bornes de la parcelle et le bâtiment.';
+  if (!SC.img) help.innerHTML = 'Ouvrez le scan ou la photo du plan de masse (image ou PDF). Il faut voir les bornes de la parcelle et le bâtiment.'
+    + (SC.free ? ' <b>Pas besoin de taper les bornes avant :</b> le calage se fait avec la carte ou avec les coordonnées écrites sur le plan.' : '');
+  else if (SC.free && SC.step === 1) help.innerHTML = SC.pend !== null
+    ? `<b>Étape 1/3 — calage :</b> donnez la position du point <b class="sc-b">${SC.clicks[SC.pend].lab}</b> : tapez X et Y s'ils sont écrits sur le plan (tableau des bornes), ou cliquez <b>📍 Prendre sur la carte</b> et touchez le même endroit sur l'image satellite.`
+    : `<b>Étape 1/3 — calage :</b> cliquez un point bien visible du plan : une borne dont les coordonnées sont écrites sur le plan, un angle de route, de clôture ou de bâtiment voisin que l'on voit aussi sur la carte. ${SC.ctl.length}/3 minimum — <b>4 ou plus, bien répartis</b>, pour vérifier le calage.`;
+  else if (SC.step === 'P') help.innerHTML = `<b>Étape 2/3 — parcelle :</b> cliquez sur les bornes (coins) de la parcelle, dans l'ordre du contour (${SC.par.length} placée${SC.par.length > 1 ? 's' : ''}). Chaque borne s'écrit aussitôt dans la case « Bornes de la parcelle » du formulaire.`;
   else if (SC.step === 1) help.innerHTML = SC.k < SC.bornes.length
     ? `<b>Étape 1/2 :</b> cliquez sur la borne <b class="sc-b">${SC.bornes[SC.k].lab}</b> (${SC.bornes[SC.k].xy[0].toFixed(2)} ; ${SC.bornes[SC.k].xy[1].toFixed(2)}) sur le scan — ${SC.clicks.length}/${SC.bornes.length}, au moins 4 conseillé. Cliquez le coin exact de la limite, pas l'étiquette. Si une borne est cliquée sous un mauvais nom, l'application la reconnaît et corrige.`
     : `<b>Étape 1/2 :</b> toutes les bornes sont placées.`;
-  else help.innerHTML = `<b>Étape 2/2 :</b> cliquez sur les coins du bâtiment, dans l'ordre du contour. ${SC.bld.length > 1 ? `Bâtiment ${SC.bld.length}.` : ''} Le cercle vert montre où le coin sera placé : avec l'aimant, un coin proche d'une borne ou d'une limite (tirets bleus), ou cliqué hors de la parcelle, est posé exactement dessus. <label style="margin-left:8px;cursor:pointer"><input type="checkbox" ${SC.magnet ? 'checked' : ''} onchange="SC.magnet=this.checked;scDraw()"> 🧲 Aimant</label>`;
+  else help.innerHTML = `<b>Étape ${SC.free ? '3/3' : '2/2'} :</b> cliquez sur les coins du bâtiment, dans l'ordre du contour. ${SC.bld.length > 1 ? `Bâtiment ${SC.bld.length}.` : ''} Le cercle vert montre où le coin sera placé : avec l'aimant, un coin proche d'une borne ou d'une limite (tirets bleus), ou cliqué hors de la parcelle, est posé exactement dessus. <label style="margin-left:8px;cursor:pointer"><input type="checkbox" ${SC.magnet ? 'checked' : ''} onchange="SC.magnet=this.checked;scDraw()"> 🧲 Aimant</label>`;
   let q = '';
   if (SC.T) {
     const worst = Math.max(...SC.T.res), col = SC.T.rms < 0.5 ? '#15803d' : SC.T.rms < 1.5 ? '#b45309' : '#b91c1c';
-    q = `<span style="color:${col}">Calage sur ${n} bornes (${SC.ctl.map(c => c.lab).join(', ')}) : erreur moyenne ${fmtM(SC.T.rms.toFixed(2))} m (max ${fmtM(worst.toFixed(2))} m)${SC.T.proj ? ' · photo inclinée corrigée' : ''}${SC.T.rms >= 1.5 ? ' — un point ne tombe pas sur une borne : annulez-le et recliquez' : ''}${SC.amb ? ' — cliquez une 4e borne pour vérifier le calage' : ''}${SC.fixed ? ` — corrigé : ${esc(SC.fixed)}` : ''}. Les cercles bleus montrent où doivent être toutes les bornes.</span>`;
-  } else if (SC.img) q = `<span>${n}/3 bornes minimum placées</span>`;
+    const fromMap = SC.ctl.some(c => c.src === 'carte');
+    q = `<span style="color:${col}">Calage sur ${SC.ctl.length} ${SC.free ? 'points' : 'bornes'} (${SC.ctl.map(c => c.lab).join(', ')}) : erreur moyenne ${fmtM(SC.T.rms.toFixed(2))} m (max ${fmtM(worst.toFixed(2))} m)${SC.T.proj ? ' · photo inclinée corrigée' : ''}${SC.T.rms >= 1.5 ? ' — un point ne tombe pas sur une borne : annulez-le et recliquez' : ''}${SC.amb ? ' — cliquez une 4e borne pour vérifier le calage' : ''}${SC.out && SC.out.length ? ` — <b>${SC.out.length} point(s) écarté(s) du calage</b> (ne tombent sur aucune borne tapée)` : ''}${SC.fixed ? ` — corrigé : ${esc(SC.fixed)}` : ''}${fromMap ? ' — points pris sur la carte : précision de l\'image satellite (environ 1 à 3 m)' : ''}.${SC.free ? '' : ' Les cercles bleus montrent où doivent être toutes les bornes.'}</span>`;
+  } else if (SC.img) q = `<span>${SC.free ? SC.ctl.length : n}/3 ${SC.free ? 'points de calage' : 'bornes'} minimum placés</span>`;
+  if (SC.free && SC.step === 1 && SC.pend !== null) q = `<span class="sc-pxy"><b>${SC.clicks[SC.pend].lab}</b> X <input id="sc-px" inputmode="decimal" placeholder="776100.70" onkeydown="if(event.key==='Enter')$('sc-py').focus()"> Y <input id="sc-py" inputmode="decimal" placeholder="425449.90" onkeydown="if(event.key==='Enter')scSetXY()">
+    <button type="button" class="sc-main" onclick="scSetXY()">✓ Valider</button><button type="button" class="sc-map" onclick="scPickMap()">📍 Prendre sur la carte</button><button type="button" onclick="scDropPend()">✕ Retirer ce point</button><em id="sc-perr"></em></span>` + q;
   const nb = SC.bld.filter(r => r.length >= 3).length;
+  if (!SC.free && SC.badB && SC.badB.length) q += `<div class="sc-bad">⚠️ <b>${SC.badB.length} borne(s) tapée(s) ne tombent pas sur le plan.</b> Pour chacune, choisissez la position à garder :
+    ${SC.badB.map((x, k) => x.borne ? `<div class="sc-badl"><b>${x.borne}</b> — tapée : ${x.typed[0].toFixed(2)} ; ${x.typed[1].toFixed(2)} · sur le plan géoréférencé : <b>${x.at[0].toFixed(2)} ; ${x.at[1].toFixed(2)}</b> (écart ${fmtM(x.d.toFixed(1))} m)
+      <button type="button" class="sc-okp" onclick="scBadChoose(${k},'plan')">📍 Garder la position du plan</button><button type="button" class="sc-okt" onclick="scBadChoose(${k},'typed')">⌨️ Garder ma saisie</button></div>` : `<div class="sc-badl">Point n° ${x.click + 1} ≈ ${x.at[0].toFixed(2)} ; ${x.at[1].toFixed(2)} : aucune borne tapée ne lui correspond (annulez-le s'il est mal cliqué).</div>`).join('')}
+    ${SC.badB.filter(x => x.borne).length > 1 ? `<div class="sc-badl"><button type="button" class="sc-okp" onclick="scBadAll('plan')">📍 Tout garder d'après le plan</button><button type="button" class="sc-okt" onclick="scBadAll('typed')">⌨️ Tout garder comme tapé</button></div>` : ''}
+    <small>La position du plan vient du calage sur les bonnes bornes (précision ≈ ${fmtM(SC.T ? Math.max(0.1, SC.T.rms).toFixed(2) : '0.2')} m) ; le tableau de coordonnées du plan reste la référence.</small></div>`;
+  if (!SC.free && SC.wrote) q += `<div class="sc-sides" style="color:#86efac">✅ Case « Bornes de la parcelle » mise à jour avec les positions choisies.</div>`;
+  if (!SC.free && SC.img && SC.step === 1 && SC.bornes.length >= 3) q += `<div class="sc-sides">📏 Côtés d'après vos coordonnées : ${scSides()} — <b>comparez avec les cotes écrites sur le plan</b> ; un côté très différent montre une borne mal tapée.</div>`;
   bar.innerHTML = `${q}<span class="sc-btns">
-    ${SC.img && SC.step === 1 && SC.k < SC.bornes.length ? '<button type="button" onclick="scSkip()" title="Cette borne n\'est pas visible sur le scan">Passer cette borne</button>' : ''}
-    ${SC.img && SC.step === 1 && SC.T ? '<button type="button" class="sc-main" onclick="SC.step=2;scUI();scDraw()">Étape 2 : coins du bâtiment ▶</button>' : ''}
+    ${SC.img && SC.step === 1 && !SC.free && SC.k < SC.bornes.length ? '<button type="button" onclick="scSkip()" title="Cette borne n\'est pas visible sur le scan">Passer cette borne</button>' : ''}
+    ${SC.img && SC.step === 1 && SC.T && !SC.free ? '<button type="button" class="sc-main" onclick="SC.step=2;scUI();scDraw()">Étape 2 : coins du bâtiment ▶</button>' : ''}
+    ${SC.img && SC.step === 1 && SC.T && SC.free && SC.pend === null ? '<button type="button" class="sc-main" onclick="SC.step=\'P\';scUI();scDraw()">Étape 2 : bornes de la parcelle ▶</button>' : ''}
+    ${SC.step === 'P' ? `<button type="button" class="sc-main" ${SC.par.length >= 3 ? '' : 'disabled'} onclick="SC.step=2;scUI();scDraw()">Étape 3 : coins du bâtiment ▶</button>` : ''}
     ${SC.step === 2 ? `<button type="button" onclick="if(SC.bld[SC.bld.length-1].length>=3){SC.bld.push([]);scUI();}">➕ Autre bâtiment</button>` : ''}
     ${SC.img ? '<button type="button" onclick="scUndo()">↶ Annuler le dernier point</button>' : ''}
-    ${SC.step === 2 ? `<button type="button" class="sc-main" ${nb ? '' : 'disabled'} onclick="scWrite()">✅ Écrire les coordonnées (${nb} bâtiment${nb > 1 ? 's' : ''})</button>` : ''}</span>
+    ${SC.step === 2 ? `<button type="button" class="sc-main" ${nb || (SC.free && SC.par.length >= 3) ? '' : 'disabled'} onclick="scWrite()">✅ Écrire les coordonnées (${SC.free ? 'parcelle + ' : ''}${nb} bâtiment${nb > 1 ? 's' : ''})</button>` : ''}</span>
+    ${SC.step === 'P' && SC.par.length ? `<div class="sc-xy">${SC.par.map((p, j) => { const u = SC.T.T(p); return `<span>B${j + 1} : ${u[0].toFixed(2)} ${u[1].toFixed(2)}</span>`; }).join('')}</div>` : ''}
     ${SC.step === 2 && SC.bld.some(r => r.length) ? `<div class="sc-xy">${SC.bld.map((r, i) => r.map((p, j) => { const u = scUTM(p); return `<span>${SC.bld.length > 1 ? i + 1 + '.' : ''}C${j + 1} : ${u[0].toFixed(2)} ${u[1].toFixed(2)}</span>`; }).join('')).join('')}</div>` : ''}`;
 }
 function scDraw() {
@@ -2108,12 +2267,27 @@ function scDraw() {
   if (SC.inv) SC.bornes.forEach(b => { const [x, y] = S(SC.inv.T(b.xy));
     g.strokeStyle = '#2563eb'; g.lineWidth = 2.5; g.beginPath(); g.arc(x, y, 11, 0, 7); g.stroke();
     g.fillStyle = '#1d4ed8'; g.strokeStyle = '#fff'; g.lineWidth = 3; g.strokeText(b.lab, x - 30, y + 22); g.fillText(b.lab, x - 30, y + 22); g.lineWidth = 2; });
-  if (!SC.ctl.length) SC.clicks.forEach(c => { const [x, y] = S(c.px); g.strokeStyle = '#fff'; g.fillStyle = '#ea580c'; g.beginPath(); g.arc(x, y, 7, 0, 7); g.fill(); g.stroke(); });
-  SC.ctl.forEach(c => { if (!c) return; const [x, y] = S(c.px);
+  if (SC.free) SC.clicks.forEach((c, i) => { const [x, y] = S(c.px), pend = i === SC.pend;
+    g.strokeStyle = '#fff'; g.fillStyle = pend ? '#facc15' : c.src === 'carte' ? '#22c55e' : '#ea580c'; g.beginPath(); g.arc(x, y, pend ? 9 : 7, 0, 7); g.fill(); g.stroke();
+    if (pend) { g.strokeStyle = '#facc15'; g.beginPath(); g.arc(x, y, 16, 0, 7); g.stroke(); }
+    g.fillStyle = '#ea580c'; g.strokeStyle = '#fff'; g.lineWidth = 3; g.strokeText(c.lab, x + 10, y - 9); g.fillText(c.lab, x + 10, y - 9); g.lineWidth = 2; });
+  else if (!SC.ctl.length) SC.clicks.forEach(c => { const [x, y] = S(c.px); g.strokeStyle = '#fff'; g.fillStyle = '#ea580c'; g.beginPath(); g.arc(x, y, 7, 0, 7); g.fill(); g.stroke(); });
+  if (!SC.free && SC.out) SC.out.forEach(i => { const c = SC.clicks[i]; if (!c) return; const [x, y] = S(c.px);
+    g.strokeStyle = '#fff'; g.fillStyle = '#dc2626'; g.beginPath(); g.arc(x, y, 8, 0, 7); g.fill(); g.stroke();
+    g.fillStyle = '#dc2626'; g.strokeStyle = '#fff'; g.lineWidth = 3; g.strokeText('? n°' + (i + 1), x + 10, y - 9); g.fillText('? n°' + (i + 1), x + 10, y - 9); g.lineWidth = 2; });
+  if (!SC.free) SC.ctl.forEach(c => { if (!c) return; const [x, y] = S(c.px);
     g.strokeStyle = '#fff'; g.fillStyle = '#ea580c'; g.beginPath(); g.arc(x, y, 7, 0, 7); g.fill(); g.stroke();
     g.fillStyle = '#ea580c'; g.strokeStyle = '#fff'; g.lineWidth = 3; g.strokeText(c.lab, x + 9, y - 8); g.fillText(c.lab, x + 9, y - 8); g.lineWidth = 2; });
   // the parcel as the coordinates say it is (blue dashed), to see the limits the building must respect
-  if (SC.inv && SC.step === 2) {
+  if (SC.free && SC.par.length) {                       // parcel read on the scan (free mode)
+    g.strokeStyle = '#2563eb'; g.fillStyle = 'rgba(37,99,235,.12)'; g.lineWidth = 2.5; g.beginPath();
+    SC.par.forEach((p, i) => { const [x, y] = S(p); i ? g.lineTo(x, y) : g.moveTo(x, y); });
+    if (SC.par.length >= 3) { g.closePath(); g.fill(); } g.stroke();
+    SC.par.forEach((p, i) => { const [x, y] = S(p); g.fillStyle = '#1d4ed8'; g.beginPath(); g.arc(x, y, 5, 0, 7); g.fill();
+      g.strokeStyle = '#fff'; g.lineWidth = 3; g.strokeText('B' + (i + 1), x + 7, y - 7); g.fillText('B' + (i + 1), x + 7, y - 7); g.lineWidth = 2; });
+  }
+  if (SC.hover && SC.step === 'P') { const [x, y] = S(SC.hover); g.strokeStyle = '#2563eb'; g.lineWidth = 2.5; g.beginPath(); g.arc(x, y, 9, 0, 7); g.stroke(); g.lineWidth = 2; }
+  if (SC.inv && SC.step === 2 && !SC.free) {
     g.save(); g.setLineDash([8, 6]); g.strokeStyle = '#2563eb'; g.lineWidth = 2;
     scParcelXY().forEach(r => { g.beginPath(); r.forEach((u, i) => { const [x, y] = S(SC.inv.T(u)); i ? g.lineTo(x, y) : g.moveTo(x, y); }); g.closePath(); g.stroke(); });
     g.restore();
@@ -2137,9 +2311,11 @@ function scDraw() {
 }
 function scWrite() {
   const rings = SC.bld.filter(r => r.length >= 3).map(r => r.map(p => scUTM(p)));
-  if (!rings.length) return;
+  if (!rings.length && !(SC.free && SC.par.length >= 3)) return;
   const txt = rings.map(r => r.map(u => `${u[0].toFixed(2)}  ${u[1].toFixed(2)}`).join('\n')).join('\n\n');
   const ta = $('df-bati'); if (ta) ta.value = txt;
+  if (SC.free && SC.T && SC.par.length >= 3 && $('df-coords'))   // parcel read on the scan -> bornes of the form
+    $('df-coords').value = SC.par.map(p => { const u = SC.T.T(p); return `${u[0].toFixed(2)}  ${u[1].toFixed(2)}`; }).join('\n');
   // new file: the scanned plan is joined to its documents (removable in the list)
   if (SC.file && DOS.cur && !DOS.cur.dossier_id && $('pd-list')) pendAdd([SC.file], DOCS.types.find(t => /plan/i.test(t)) || 'Autre', 'Plan de masse (coins du bâtiment lus dessus)');
   scClose(); traceDossierPlot(true);
@@ -4947,15 +5123,17 @@ const RD = {
   show: { primary: true, secondary: true, tertiary: false },        // drawn on the map
   measure: { primary: true, secondary: true, tertiary: true },      // distances asked
   from: 'bâtiment',
+  osm: true,                                                        // also the roads of the map (OpenStreetMap) missing from the database
   mode: 'car'                                                       // 'air' straight line, 'car' by the road, 'foot' on foot (paths)
 };
-try { const s = JSON.parse(localStorage.getItem('mbani-roads') || 'null'); if (s) { Object.assign(RD.show, s.show || {}); Object.assign(RD.measure, s.measure || {}); if (s.from) RD.from = s.from; if (s.mode && s.mode !== 'air') RD.mode = s.mode; } } catch (e) {}
-const rdSave = () => { try { localStorage.setItem('mbani-roads', JSON.stringify({ show: RD.show, measure: RD.measure, from: RD.from, mode: RD.mode })); } catch (e) {} };
+try { const s = JSON.parse(localStorage.getItem('mbani-roads') || 'null'); if (s) { Object.assign(RD.show, s.show || {}); Object.assign(RD.measure, s.measure || {}); if (s.from) RD.from = s.from; if (typeof s.osm === 'boolean') RD.osm = s.osm; if (s.mode && s.mode !== 'air') RD.mode = s.mode; } } catch (e) {}
+const rdSave = () => { try { localStorage.setItem('mbani-roads', JSON.stringify({ show: RD.show, measure: RD.measure, from: RD.from, mode: RD.mode, osm: RD.osm })); } catch (e) {} };
 const RD_KEYS = Object.keys(RD.cls);
-const rdHas = (k) => !!(RD.info && RD.info.classes && RD.info.classes[k]);
+const rdHas = (k) => !!(RD.info && ((RD.info.classes && RD.info.classes[k]) || (RD.info.added && RD.info.added[k])));
 const rdAny = () => RD_KEYS.some(rdHas);
 
 // which road classes exist in the database (asked once)
+RD.ver = 0;
 RD.ready = (window.SERVER_READY || Promise.resolve()).then(() => fetch(`${API_BASE}/api/roads/info`)).then(r => r.ok ? r.json() : null).catch(() => null).then(j => { RD.info = j; rdPanel(); rdLegend(); rdRefreshMap(); return j; });
 
 // ---- map layers: a road pane under the parcels, one canvas, casing + core line per class ----
@@ -4969,7 +5147,12 @@ RD_KEYS.forEach(k => {
     style: () => ({ color: c.casing, weight: (c.w + 2.5) * rdScale(), opacity: k === 'tertiary' ? 0.8 : 0.9, lineCap: 'round', lineJoin: 'round' }) });
   const core = L.geoJSON(null, { pane: 'roads', renderer: RD.renderer,
     style: () => ({ color: c.core, weight: c.w * rdScale(), opacity: 1, lineCap: 'round', lineJoin: 'round' }),
-    onEachFeature: (f, l) => l.bindTooltip(`<b>${esc(f.properties.name || 'Sans nom')}</b><br><small>${c.one}</small>`, { sticky: true, direction: 'top', opacity: 0.95 }) });
+    onEachFeature: (f, l) => {
+      const p = f.properties;
+      l.bindTooltip(`<b>${esc(p.name || 'Sans nom')}</b><br><small>${c.one}${p.added ? ' · ajoutée dans MBANI' : ''}</small>`, { sticky: true, direction: 'top', opacity: 0.95 });
+      if (p.added) l.bindPopup(() => `<b>${esc(p.name || 'Route sans nom')}</b><br>${c.one} dessinée dans MBANI${p.by ? ' par ' + esc(p.by) : ''}${p.on ? ' le ' + esc(p.on) : ''}.` +
+        (AUTH.role === 'admin' ? `<br><button type="button" class="btn-details" style="margin-top:6px" onclick="rdDelAdded(${+p.id})">🗑️ Supprimer cette route</button>` : ''));
+    } });
   RD.layers[k] = { casing, core, group: L.layerGroup([casing, core]) };
 });
 map.on('zoomend', () => RD_KEYS.forEach(k => { RD.layers[k].casing.setStyle(RD.layers[k].casing.options.style); RD.layers[k].core.setStyle(RD.layers[k].core.options.style); }));
@@ -4988,7 +5171,7 @@ async function rdLoad(k) {
   try { RD.ctrl[k] && RD.ctrl[k].abort(); } catch (e) {}
   RD.ctrl[k] = new AbortController();
   try {
-    const res = await fetch(`${API_BASE}/api/roads?class=${k}&z=${zb}&minLng=${pb.getWest()}&minLat=${pb.getSouth()}&maxLng=${pb.getEast()}&maxLat=${pb.getNorth()}`, { signal: RD.ctrl[k].signal });
+    const res = await fetch(`${API_BASE}/api/roads?class=${k}&v=${RD.ver}&z=${zb}&minLng=${pb.getWest()}&minLat=${pb.getSouth()}&maxLng=${pb.getEast()}&maxLat=${pb.getNorth()}`, { signal: RD.ctrl[k].signal });
     const gj = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error((gj.details || gj.error || 'HTTP ' + res.status));
     RD.err[k] = gj.features && !gj.features.length ? 'vide' : null;
@@ -5042,8 +5225,108 @@ function rdPanel() {
     RD_KEYS.map(k => { const c = RD.cls[k], has = rdHas(k);
       return `<label class="rd-row${has ? '' : ' off'}" data-k="${k}"><input type="checkbox" ${RD.show[k] && has ? 'checked' : ''} ${has ? '' : 'disabled'} onchange="rdShow('${k}', this.checked)">
         <span class="rd-sw" style="background:${c.core};box-shadow:0 0 0 1.5px ${c.casing}"></span>${c.label}<small></small></label>`; }).join('') +
+    (isStaffUser() ? `<button type="button" class="rd-add" onclick="rdDrawStart()">✏️ Ajouter une route manquante</button>` : '') +
     `<div id="rd-err" class="rd-note" style="display:none;color:#b91c1c;word-break:break-word"></div><div class="rd-note">${rdAny() ? (RD.info.limited_to && !/aucune/.test(RD.info.limited_to) ? 'Routes de la ville de Yaoundé seulement. ' : '') + 'Survolez une route pour voir son nom. Les tertiaires apparaissent en zoomant.' : 'Aucune table de routes trouvée dans la base : ' + esc((RD.info && RD.info.message) || '')}</div>`;
   rdPanelState();
+}
+// ---- DRAW A MISSING ROAD (staff): click its axis on the satellite image, choose its type, confirm,
+// and it is saved in Supabase (table route_ajoutee). It is then drawn and measured like the other roads.
+// The first and last points stick to a road already on the map (within 14 px), so the new road joins the network.
+const RDD = { on: false, pts: [], layer: null, step: 'draw', cls: null };
+function rdDrawStart() {
+  if (!isStaffUser()) return;
+  rdToggle(false);
+  Object.assign(RDD, { on: true, pts: [], step: 'draw', cls: null });
+  RDD.layer = RDD.layer || L.layerGroup();
+  RDD.layer.clearLayers().addTo(map);
+  map.on('click', rdDrawClick); map.doubleClickZoom.disable();
+  document.body.classList.add('picking-point');
+  let bar = $('rdd-bar');
+  if (!bar) { bar = document.createElement('div'); bar.id = 'rdd-bar'; document.body.appendChild(bar); }
+  bar.style.display = 'block';
+  if (map.getZoom() < 17) setDataStatus('Zoomez sur l\'image satellite (niveau 17 ou plus) pour suivre la route précisément.');
+  rdDrawUI();
+}
+function rdDrawStop() {
+  RDD.on = false; map.off('click', rdDrawClick); map.doubleClickZoom.enable();
+  document.body.classList.remove('picking-point'); setDataStatus('');
+  if (RDD.layer) RDD.layer.clearLayers();
+  const bar = $('rdd-bar'); if (bar) bar.style.display = 'none';
+}
+// stick a click to the nearest road already drawn (database layers), within 14 pixels
+function rdSnap(ll) {
+  const P = map.latLngToContainerPoint(ll); let best = null;
+  RD_KEYS.forEach(k => RD.layers[k].core.eachLayer(l => {
+    const segs = l.getLatLngs(), lines = Array.isArray(segs[0]) ? segs : [segs];
+    lines.forEach(line => { for (let i = 1; i < line.length; i++) {
+      const A = map.latLngToContainerPoint(line[i - 1]), B = map.latLngToContainerPoint(line[i]);
+      const dx = B.x - A.x, dy = B.y - A.y, t = Math.max(0, Math.min(1, ((P.x - A.x) * dx + (P.y - A.y) * dy) / (dx * dx + dy * dy || 1)));
+      const X = A.x + t * dx, Y = A.y + t * dy, d = Math.hypot(P.x - X, P.y - Y);
+      if (d < 14 && (!best || d < best.d)) best = { d, ll: map.containerPointToLatLng([X, Y]) };
+    } });
+  }));
+  return best ? best.ll : ll;
+}
+function rdDrawClick(e) {
+  if (RDD.step !== 'draw') return;
+  const ll = RDD.pts.length ? e.latlng : rdSnap(e.latlng);
+  RDD.pts.push([ll.lng, ll.lat]); rdDrawRender(); rdDrawUI();
+}
+function rdDrawLen() { let d = 0; for (let i = 1; i < RDD.pts.length; i++) d += hav(RDD.pts[i - 1], RDD.pts[i]); return d; }
+function rdDrawRender() {
+  RDD.layer.clearLayers();
+  const c = RD.cls[RDD.cls] || { casing: '#0f172a', core: '#38bdf8', w: 3 }, ll = RDD.pts.map(p => [p[1], p[0]]);
+  if (ll.length > 1) {
+    L.polyline(ll, { color: c.casing, weight: c.w * 1.5 + 4, opacity: 0.9, interactive: false }).addTo(RDD.layer);
+    L.polyline(ll, { color: c.core, weight: c.w * 1.5, opacity: 1, interactive: false }).addTo(RDD.layer);
+  }
+  ll.forEach((p, i) => {
+    const m = L.marker(p, { draggable: true, icon: L.divIcon({ className: 'rdd-pt', html: `<span>${i + 1}</span>`, iconSize: [18, 18] }) }).addTo(RDD.layer);
+    m.on('dragend', () => { let q = m.getLatLng(); if (i === 0 || i === RDD.pts.length - 1) q = rdSnap(q); RDD.pts[i] = [q.lng, q.lat]; rdDrawRender(); rdDrawUI(); });
+  });
+}
+function rdDrawUI() {
+  const bar = $('rdd-bar'); if (!bar) return;
+  const n = RDD.pts.length, len = rdDrawLen();
+  if (RDD.step === 'type') {                        // the question: which kind of road?
+    bar.innerHTML = `<b>🛣️ Quel type de route ?</b> <small>${n} points · ${fmtDist(len)}</small>
+      <div class="rdd-types">${RD_KEYS.map(k => `<button type="button" class="${RDD.cls === k ? 'on' : ''}" onclick="RDD.cls='${k}';RDD.step='confirm';rdDrawRender();rdDrawUI()"><i style="background:${RD.cls[k].core};box-shadow:0 0 0 2px ${RD.cls[k].casing}"></i>${RD.cls[k].one}<small>${{ primary: 'grand axe, route nationale', secondary: 'relie les quartiers', tertiary: 'rue de quartier, desserte' }[k]}</small></button>`).join('')}</div>
+      <label class="rdd-row">Nom <input id="rdd-nom" maxlength="120" placeholder="facultatif" value="${esc(RDD.nom || '')}" oninput="RDD.nom=this.value"></label>
+      <div class="rdd-btns"><button type="button" onclick="RDD.step='draw';rdDrawUI()">↩ Revenir au dessin</button><button type="button" class="no" onclick="rdDrawStop()">✕ Quitter</button></div>`;
+    return;
+  }
+  if (RDD.step === 'confirm') {
+    bar.innerHTML = `<b>☁️ Enregistrer dans Supabase ?</b>
+      <div class="rdd-sum">${RD.cls[RDD.cls].one}${RDD.nom ? ' « ' + esc(RDD.nom) + ' »' : ''} · ${n} points · <b>${fmtDist(len)}</b></div>
+      <div class="rdd-btns"><button type="button" class="ok" onclick="rdDrawSave()">✅ Confirmer et enregistrer</button><button type="button" onclick="RDD.step='type';rdDrawUI()">↩ Changer le type</button><button type="button" onclick="RDD.step='draw';rdDrawUI()">✏️ Revenir au dessin</button></div><div id="rdd-msg"></div>`;
+    return;
+  }
+  bar.innerHTML = `<b>✏️ Nouvelle route</b> <small>cliquez sur l'axe de la route, point après point ; les points se déplacent à la souris</small>
+    <div class="rdd-sum">${n} point${n > 1 ? 's' : ''}${n > 1 ? ' · ' + fmtDist(len) : ''}</div>
+    <div class="rdd-btns"><button type="button" ${n ? '' : 'disabled'} onclick="RDD.pts.pop();rdDrawRender();rdDrawUI()">↶ Annuler le point</button>
+      <button type="button" class="ok" ${n >= 2 ? '' : 'disabled'} onclick="RDD.step='type';rdDrawUI()">Terminer ▶</button>
+      <button type="button" class="no" onclick="rdDrawStop()">✕ Quitter</button></div>`;
+}
+async function rdDrawSave() {
+  setHTML('rdd-msg', '⏳ Enregistrement…');
+  try {
+    const j = await apiJSON('/api/roads/added', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ classe: RDD.cls, nom: RDD.nom || null, coords: RDD.pts }) });
+    RDD.nom = '';
+    rdDrawStop();
+    setDataStatus(`✅ ${RD.cls[j.classe].one} enregistrée (${fmtDist(+j.longueur_m)})${j.where === 'local' ? ' dans la base locale (Supabase injoignable)' : ' dans Supabase'}.`);
+    setTimeout(() => setDataStatus(''), 6000);
+    await rdReloadAll(j.classe);
+  } catch (e) { setHTML('rdd-msg', '<span style="color:#fca5a5">❌ ' + esc(e.message) + '</span>'); }
+}
+async function rdReloadAll(k) {
+  RD.ver = Date.now(); RD.last = {}; RD.cache = {}; ROAD.cache = {};
+  try { RD.info = await (await fetch(`${API_BASE}/api/roads/info?v=${RD.ver}`)).json(); } catch (e) {}
+  if (k) RD.show[k] = true;
+  rdPanel(); rdLegend(); rdRefreshMap();
+}
+async function rdDelAdded(id) {
+  try { await apiJSON('/api/roads/added/' + id, { method: 'DELETE' }); map.closePopup(); await rdReloadAll(); setDataStatus('🗑️ Route supprimée.'); setTimeout(() => setDataStatus(''), 4000); }
+  catch (e) { setDataStatus('❌ ' + e.message); }
 }
 function rdPanelState() {
   const z = map.getZoom();
@@ -5060,7 +5343,9 @@ function rdPanelState() {
 function rdShow(k, on) { RD.show[k] = on; rdSave(); rdLegend(); rdLoad(k); rd3dRefresh(); }
 function rdToggle(open) {
   const d = $('rd-panel'); if (!d) return;
-  d.classList.toggle('open', open === undefined ? !d.classList.contains('open') : open);
+  const willOpen = open === undefined ? !d.classList.contains('open') : open;
+  if (willOpen && RD.info) rdPanel();               // the "add a road" button follows the login
+  d.classList.toggle('open', willOpen);
   $('fab-roads') && $('fab-roads').classList.toggle('active', d.classList.contains('open'));
 }
 (function () {
@@ -5120,21 +5405,75 @@ function rdShapeGeom(r, from) {
   const use = (from === 'parcelle' && par) || !bld ? 'parcelle' : 'bâtiment';
   return { geom: use === 'parcelle' ? par : bld, from: use, both: !!(bld && par) };
 }
+// ROADS OF THE MAP MISSING FROM THE DATABASE: the roads drawn on the base map come from OpenStreetMap (OSM).
+// Around the building, OSM is read (Overpass) and its roads are sorted into the same three classes; for each
+// class the nearest road is kept, whether it comes from the database or from OSM (marked "carte OSM").
+//   primary   <- motorway, trunk, primary         secondary <- secondary
+//   tertiary  <- tertiary, unclassified, residential, living_street (the streets of the quartiers)
+const RD_OSM_CLASS = (t) => { t = String(t || '').replace('_link', ''); return /^(motorway|trunk|primary)$/.test(t) ? 'primary' : t === 'secondary' ? 'secondary' : /^(tertiary|unclassified|residential|living_street)$/.test(t) ? 'tertiary' : null; };
+RD.osmCache = {};
+async function rdOSM(geom) {
+  const rings = [];
+  (geom.type === 'Polygon' ? [geom.coordinates] : geom.coordinates).forEach(p => p && p[0] && rings.push(p[0].map(([x, y]) => toUTM(x, y))));
+  if (!rings.length) return {};
+  const all = rings.flat(), cx = all.reduce((t, p) => t + p[0], 0) / all.length, cy = all.reduce((t, p) => t + p[1], 0) / all.length;
+  const ck = Math.round(cx / 50) + ',' + Math.round(cy / 50);
+  if (RD.osmCache[ck]) return RD.osmCache[ck];
+  const [lng, lat] = toWGS(cx, cy);
+  const q = `[out:json][timeout:25];(way(around:600,${lat},${lng})["highway"~"^(tertiary|unclassified|residential|living_street)(_link)?$"];` +
+            `way(around:3000,${lat},${lng})["highway"~"^(motorway|trunk|primary|secondary)(_link)?$"];);out geom;`;
+  const j = await overpass(q);
+  const per = {};
+  (j.elements || []).forEach(w => {
+    const k = RD_OSM_CLASS((w.tags || {}).highway);
+    if (!k || !w.geometry || w.geometry.length < 2) return;
+    const ll = w.geometry.map(g => [g.lon, g.lat]), pts = ll.map(p => toUTM(p[0], p[1]));
+    let best = null;
+    rings.forEach(ring => { for (let i = 0; i < ring.length - 1; i++) for (let m = 0; m < pts.length - 1; m++) { const x = segDist(ring[i], ring[i + 1], pts[m], pts[m + 1]); if (!best || x.d < best.d) best = x; } });
+    if (!best) return;
+    const name = (w.tags || {}).name || (w.tags || {}).ref || '';
+    const P = per[k] || (per[k] = { lines: [], c: [] });
+    P.lines.push(ll);
+    P.c.push({ d: best.d, name, from: toWGS(best.p[0], best.p[1]), at: toWGS(best.q[0], best.q[1]), type: w.tags.highway });
+  });
+  const out = {};
+  Object.entries(per).forEach(([k, P]) => {
+    P.c.sort((a, b) => a.d - b.d);
+    const h = P.c[0];
+    out[k] = { cls: k, label: RD.cls[k].one, d: h.d, name: h.name, line: [h.from, h.at], p: h.from, q: h.at, cands: P.c.slice(0, 6), lines: P.lines, src: 'osm', osmType: h.type };
+  });
+  RD.osmCache[ck] = out;
+  return out;
+}
+function rdOsm(key) { RD.osm = !RD.osm; rdSave(); RD.cache = {}; rdRedraw(key); }
 roadDistance = async function (key, r) {
   RD.ctx[key] = r;
   await RD.ready;
   if (!rdAny()) { const o = await _roadDistanceOSM(key, r); o.src = 'osm'; return o; }     // no road table: OpenStreetMap as before
   const sh = rdShapeGeom(r, RD.from);
   if (!sh.geom) throw new Error('pas de géométrie (bâtiment ou parcelle) pour mesurer');
-  const ck = key + '|' + sh.from;
+  const ck = key + '|' + sh.from + '|' + (RD.osm ? 'osm' : 'db');
   if (!RD.cache) RD.cache = {};
   if (!RD.cache[ck]) {
-    const res = await fetch(`${API_BASE}/api/roads/distance`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ geometry: sh.geom }) });
-    const j = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(j.error || 'HTTP ' + res.status);
-    const hits = RD_KEYS.filter(k => j.roads && j.roads[k] && j.roads[k].line).map(k => ({ cls: k, ...j.roads[k], p: j.roads[k].line[0], q: j.roads[k].line[j.roads[k].line.length - 1] }));
-    if (!hits.length) throw new Error('le serveur n\'a renvoyé aucune route (' + ((j.available || []).length ? 'tables : ' + j.available.join(', ') : 'tables des routes introuvables') + ')');
-    RD.cache[ck] = { src: 'db', from: sh.from, both: sh.both, hits };     // only a real result is kept
+    // the database and the map (OSM) are asked at the same time
+    const [dbr, osm] = await Promise.all([
+      fetch(`${API_BASE}/api/roads/distance`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ geometry: sh.geom }) })
+        .then(async res => { const j = await res.json().catch(() => ({})); if (!res.ok) throw new Error(j.error || 'HTTP ' + res.status); return j; })
+        .catch(e => ({ err: e.message })),
+      RD.osm ? rdOSM(sh.geom).catch(e => ({ _err: e.message })) : Promise.resolve({})
+    ]);
+    const j = dbr || {};
+    let hits = RD_KEYS.filter(k => j.roads && j.roads[k] && j.roads[k].line).map(k => ({ cls: k, ...j.roads[k], p: j.roads[k].line[0], q: j.roads[k].line[j.roads[k].line.length - 1], src: 'db' }));
+    // for each class, the road of the map wins when it is clearly nearer than the road of the database
+    let osmUsed = 0;
+    RD_KEYS.forEach(k => {
+      const o2 = osm && osm[k]; if (!o2) return;
+      const i = hits.findIndex(h => h.cls === k);
+      if (i < 0) { hits.push(o2); osmUsed++; }
+      else if (o2.d < hits[i].d - 2) { hits[i] = { ...o2, dbD: hits[i].d, dbName: hits[i].name }; osmUsed++; }
+    });
+    if (!hits.length) throw new Error(j.err ? 'routes de la base : ' + j.err + (osm && osm._err ? ' ; carte OSM : ' + osm._err : '') : 'aucune route trouvée autour (' + ((j.available || []).length ? 'tables : ' + j.available.join(', ') : 'tables des routes introuvables') + ')');
+    RD.cache[ck] = { src: 'db', from: sh.from, both: sh.both, hits, osmUsed, osmErr: osm && osm._err, dbErr: j.err };     // only a real result is kept
   }
   if (RD.mode !== 'air') await rdNetwork(RD.cache[ck], RD.mode);
   const o = { ...RD.cache[ck], key, mode: RD.mode };
@@ -5269,7 +5608,7 @@ async function rdNetwork(c, mode) {
     if (best) {
       // cut the route at its first contact with a road of this class
       try {
-        const g = await ownGraph(o, best.at), tr = trimRoute(best.geom, g.L[h.cls]);
+        const tr = trimRoute(best.geom, h.src === 'osm' ? h.lines : (await ownGraph(o, best.at)).L[h.cls]);
         if (tr) { const w0 = hav(o, best.geom[0]); best = { ...best, d: tr.d + w0, geom: tr.geom, at: tr.geom[tr.geom.length - 1] }; }
       } catch (e) { /* keep the whole route */ }
     }
@@ -5299,12 +5638,15 @@ roadHTML = function (o, r, compact) {
   let html = `<div class="rd-chips"><span>Distance à :</span>` +
     RD_KEYS.filter(rdHas).map(k => chip(RD.measure[k], `rdPick('${o.key}','${k}')`, `<i style="background:${RD.cls[k].line}"></i>${RD.cls[k].one.replace('Route ', '').replace(/^./, c => c.toUpperCase())}`, 'Afficher / masquer cette distance')).join('') + `</div>`;
   if (o.both) html += `<div class="rd-chips"><span>Depuis :</span>` + chip(o.from === 'bâtiment', `rdFrom('${o.key}','bâtiment')`, '🏠 Bâtiment') + chip(o.from === 'parcelle', `rdFrom('${o.key}','parcelle')`, '▭ Parcelle') + `</div>`;
+  html += `<div class="rd-chips"><span>Routes :</span>` + chip(true, '', '🗄️ Base', 'Routes importées dans Supabase') + chip(RD.osm, `rdOsm('${o.key}')`, '🗺️ + carte (OSM)', 'Ajouter les routes visibles sur la carte (OpenStreetMap) qui manquent dans la base') + `</div>`;
   html += `<div class="rd-chips"><span>Itinéraire :</span>` + chip(o.mode === 'car', `rdMode('${o.key}','car')`, '🛣️ Par la route', 'En suivant les rues (voiture)') + chip(o.mode === 'foot', `rdMode('${o.key}','foot')`, '🚶 À pied', 'Rues, sentiers et raccourcis') + `</div>`;
   const sel = o.hits.filter(h => RD.measure[h.cls]).map(h => rdShown(o, h)).sort((a, b) => a.d - b.d);
   if (!RD_KEYS.some(k => RD.measure[k])) html += `<div class="doc-muted">Choisissez au moins un type de route.</div>`;
   else if (!sel.length) html += `<div class="doc-muted">Aucune route de ce type dans la base.</div>`;
   else html += `<div class="rd-res">` + sel.map(h => `<b style="color:${RD.cls[h.cls].line}">${RD.cls[h.cls].one}</b>
-      <span>${h.d < 0.5 ? `<b class="v zero">0 m</b> — la route touche le ${o.from}` : h.none ? `<small style="color:#b45309">aucun chemin trouvé par les routes</small>` : `<b class="v">${fmtDist(h.d)}</b>${h.net ? ` <small>${o.mode === 'foot' ? 'à pied' : 'par la route'}${h.own ? ' (réseau de la base)' : ''}</small>` : ''}`}${h.name ? ` · ${esc(h.name)}` : ''}${h.via ? ` <small>via ${esc(h.via)}</small>` : ''}</span>`).join('') + `</div>`;
+      <span>${h.d < 0.5 ? `<b class="v zero">0 m</b> — la route touche le ${o.from}` : h.none ? `<small style="color:#b45309">aucun chemin trouvé par les routes</small>` : `<b class="v">${fmtDist(h.d)}</b>${h.net ? ` <small>${o.mode === 'foot' ? 'à pied' : 'par la route'}${h.own ? ' (réseau de la base)' : ''}</small>` : ''}`}${h.name ? ` · ${esc(h.name)}` : ''}${h.via ? ` <small>via ${esc(h.via)}</small>` : ''}${h.src === 'osm' ? ` <small class="rd-osm" title="Route visible sur la carte mais absente de la base Supabase${h.dbD ? ' (route de la base la plus proche : ' + fmtDist(h.dbD) + ')' : ''}">carte OSM</small>` : ''}</span>`).join('') + `</div>`;
+  if (o.osmUsed) html += `<div class="doc-muted" style="font-size:11.5px">🗺️ ${o.osmUsed} route(s) prise(s) sur la carte (OpenStreetMap) car absentes ou plus loin dans la base : pensez à les ajouter à la couche des routes dans QGIS.</div>`;
+  if (RD.osm && o.osmErr) html += `<div class="doc-muted" style="font-size:11.5px;color:#b45309">Routes de la carte (OSM) non lues : ${esc(o.osmErr)} — seules les routes de la base sont utilisées.</div>`;
   if (o.mode !== 'air' && !(o.net && o.net[o.mode])) html += `<div class="doc-muted" style="color:#b45309">Itinéraire indisponible pour l'instant${o.netErr ? ' (' + esc(o.netErr) + ')' : ''} : distance en ligne droite indiquée, sans tracé. <a href="#" onclick="rdRetry('${o.key}'); return false;">Réessayer</a></div>`;
   const need = parseFloat(r && r.retrait_minimal_m), decl = parseFloat(r && r.recul_voies_publiques);
   if (!compact && sel.length && (need > 0 || decl > 0)) {
