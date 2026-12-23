@@ -500,6 +500,9 @@
   .wl-people { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 16px; }
   .wl-person { display: flex; gap: 10px; align-items: center; background: #fff; border-radius: 14px; padding: 9px 12px; color: #0f172a; }
   .wl-emb { width: 44px; height: 44px; border-radius: 50%; flex: none; display: grid; place-items: center; font-size: 21px; background: #fff; border: 3px solid #fcd116; box-shadow: 0 0 0 2px #007a5e; }
+  .wl-emb { position: relative; overflow: hidden; }
+  .wl-photo { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center 20%; border-radius: 50%; background: #fff; }
+  .wl-person .wl-emb { width: 64px; height: 64px; }
   .wl-person b { display: block; font-size: 13.5px; } .wl-person small { color: #475569; font-size: 11.5px; line-height: 1.3; display: block; }
   .cm-map { width: 100%; max-width: 360px; height: auto; filter: drop-shadow(0 10px 22px rgba(0,0,0,.45)); }
   .cm-r { stroke: #fff; stroke-width: 1.1; opacity: 0; transition: filter .2s; }
@@ -759,6 +762,30 @@
   .sc-btns { margin-left: auto; display: flex; flex-wrap: wrap; gap: 4px; }
   .sc-btns .sc-main { background: #16a34a; font-weight: 700; }
   .sc-btns button:disabled { opacity: .45; }
+  .sc-pxy { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; width: 100%; }
+  .sc-pxy input { width: 120px; padding: 5px 7px; border-radius: 7px; border: 1px solid #475569; background: #0f172a; color: #fff; font: 13px ui-monospace, Consolas, monospace; }
+  .sc-pxy button { border: 0; border-radius: 8px; background: #1e293b; color: #fff; padding: 6px 10px; cursor: pointer; font-size: 13px; }
+  .sc-pxy .sc-main { background: #16a34a; font-weight: 700; } .sc-pxy .sc-map { background: #2563eb; font-weight: 700; }
+  .sc-pxy em { color: #fca5a5; font-style: normal; }
+  .sc-bad { width: 100%; background: #7f1d1d; color: #fff; border-radius: 8px; padding: 6px 10px; line-height: 1.4; }
+  .rd-add { width: 100%; margin: 6px 0 2px; border: 0; border-radius: 9px; padding: 7px; background: #0f172a; color: #fff; font-weight: 700; cursor: pointer; }
+  #rdd-bar { display: none; position: fixed; left: 50%; transform: translateX(-50%); bottom: 18px; z-index: 5000; width: min(520px, calc(100vw - 20px)); background: #0f172a; color: #fff; border-radius: 14px; padding: 10px 12px; box-shadow: 0 10px 30px rgba(0,0,0,.4); font-size: 13px; }
+  #rdd-bar small { color: #94a3b8; } .rdd-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 7px 0; }
+  .rdd-row select, .rdd-row input { margin-left: 4px; padding: 5px 7px; border-radius: 7px; border: 1px solid #475569; background: #1e293b; color: #fff; }
+  .rdd-sum { margin: 4px 0; color: #cbd5e1; } .rdd-btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .rdd-btns button { border: 0; border-radius: 8px; padding: 7px 11px; background: #334155; color: #fff; cursor: pointer; font-weight: 600; }
+  .rdd-btns button.ok { background: #16a34a; } .rdd-btns button.no { background: #b91c1c; } .rdd-btns button:disabled { opacity: .45; }
+  .rdd-types { display: grid; gap: 6px; margin: 8px 0; }
+  .rdd-types button { display: grid; grid-template-columns: 26px 1fr; align-items: center; text-align: left; gap: 0 10px; border: 1px solid #475569; background: #1e293b; color: #fff; border-radius: 10px; padding: 8px 10px; cursor: pointer; font-weight: 700; font-size: 14px; }
+  .rdd-types button:hover, .rdd-types button.on { border-color: #22c55e; background: #14532d; }
+  .rdd-types i { grid-row: span 2; width: 22px; height: 8px; border-radius: 4px; } .rdd-types small { color: #94a3b8; font-weight: 400; font-size: 11.5px; }
+  .rdd-pt span { display: grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; background: #fff; border: 2px solid #0f172a; color: #0f172a; font: 700 10px system-ui; cursor: move; }
+  .rd-osm { background: #dbeafe; color: #1d4ed8; border-radius: 6px; padding: 0 5px; font-weight: 700; }
+  .sc-badl { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 5px; }
+  .sc-badl button { border: 0; border-radius: 8px; padding: 5px 10px; color: #fff; cursor: pointer; font-weight: 700; font-size: 12.5px; }
+  .sc-okp { background: #2563eb; } .sc-okt { background: #475569; }
+  .sc-bad small { display: block; margin-top: 4px; color: #fecaca; }
+  .sc-sides { width: 100%; color: #cbd5e1; font-size: 12px; line-height: 1.4; }
   .sc-xy { width: 100%; display: flex; flex-wrap: wrap; gap: 4px 14px; font: 12px ui-monospace, Consolas, monospace; color: #cbd5e1; max-height: 70px; overflow: auto; }
   .bh-box { display: none; border: 1px solid #c7d2fe; background: #f8faff; border-radius: 8px; padding: 8px 10px; font-size: 12.5px; }
   .bh-box.open { display: block; }
@@ -796,8 +823,47 @@
   .pw-eye:hover, .pw-eye:focus-visible { background: #f1f5f9; opacity: 1; outline: none; }
   .pw-eye.on { filter: none; opacity: 1; }
 </style>
+<style>
+  /* language choice (FR / EN) */
+  #lang-pick { position: fixed; inset: 0; z-index: 99999; background: transparent; display: none; }
+  #lang-pick.open { display: block; }
+  #lang-pick .lp-card { position: absolute; top: 64px; right: 16px; width: 300px; padding: 18px 16px; animation: lpIn .18s ease-out; }
+  #lang-pick .lp-card::before { content: ''; position: absolute; top: -8px; right: 150px; border: 8px solid transparent; border-top: 0; border-bottom-color: #fff; }
+  #lang-pick .lp-card::before { right: 270px; }
+  @keyframes lpIn { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+  #lang-pick h2 { font-size: 17px; } #lang-pick .lp-btns button { padding: 10px; font-size: 15px; }
+  .lp-btns button.cur { border-color: #16a34a; background: #f0fdf4; }
+  .lp-card { background: #fff; color: #0f172a; border-radius: 20px; padding: 26px 24px; width: min(420px, 100%); text-align: center; box-shadow: 0 24px 60px rgba(0,0,0,.45); }
+  .lp-card h2 { margin: 6px 0 4px; font-size: 20px; } .lp-card p { margin: 0 0 18px; color: #475569; font-size: 13.5px; }
+  .lp-btns { display: grid; gap: 10px; } .lp-btns button { display: flex; align-items: center; gap: 12px; justify-content: center; border: 2px solid #e2e8f0; background: #f8fafc; border-radius: 14px; padding: 14px; font-size: 16px; font-weight: 700; cursor: pointer; }
+  .lp-btns button:hover { border-color: #16a34a; background: #f0fdf4; } .lp-btns b { font-size: 26px; }
+  .lp-flag { display: flex; height: 8px; border-radius: 4px; overflow: hidden; margin: 0 auto 12px; width: 90px; } .lp-flag i { flex: 1; } 
+  #lang-sw { border: 1px solid rgba(252,209,22,.7); background: rgba(252,209,22,.12); color: #fde68a; border-radius: 999px; padding: 7px 12px; font: 700 12.5px system-ui; cursor: pointer; margin-right: 8px; }
+  #lang-sw:hover { background: #fcd116; color: #14532d; }
+  .wl-lg { display: inline-grid; place-items: center; min-width: 24px; height: 18px; border-radius: 5px; background: #fcd116; color: #14532d; font-size: 10.5px; letter-spacing: .5px; }
+  .lp-code { display: inline-grid; place-items: center; width: 40px; height: 28px; border-radius: 8px; background: #14532d; color: #fcd116; font-size: 14px !important; letter-spacing: 1px; }
+  /* the automatic translator works in the background: its bar and bubbles are hidden */
+  .goog-te-banner-frame, .skiptranslate > iframe, #goog-gt-tt, .goog-te-balloon-frame, .VIpgJd-ZVi9od-ORHb-OEVmcd, .VIpgJd-ZVi9od-aZ2wEe-wOHMyf { display: none !important; }
+  body { top: 0 !important; } font[style] { background: none !important; box-shadow: none !important; }
+  #gt-el { display: none; }
+  .wl-lyr-btn { border: 1px solid rgba(255,255,255,.4); background: rgba(0,0,0,.25); color: #fff; border-radius: 999px; padding: 6px 11px; font-size: 12px; cursor: pointer; }
+  .wl-lyrics { display: none; width: 100%; margin-top: 8px; background: rgba(0,0,0,.35); border-radius: 12px; padding: 10px 14px; white-space: pre-line; font-size: 13px; line-height: 1.55; max-height: 240px; overflow: auto; color: #fef9c3; }
+  .wl-lyrics.open { display: block; }
+</style>
 </head>
 <body>
+<div id="lang-pick" role="dialog" aria-label="Langue / Language" translate="no" onclick="if(event.target===this)this.classList.remove('open')">
+  <div class="lp-card">
+    <div class="lp-flag"><i style="background:#007a5e"></i><i style="background:#ce1126"></i><i style="background:#fcd116"></i></div>
+    <h2>MBANI WebGIS</h2>
+    <p>Choisissez votre langue<br>Choose your language</p>
+    <div class="lp-btns">
+      <button type="button" onclick="mbaniLang('fr')"><b class="lp-code">FR</b> Français</button>
+      <button type="button" onclick="mbaniLang('en')"><b class="lp-code">EN</b> English</button>
+    </div>
+  </div>
+</div>
+<div id="gt-el"></div>
 
 <!-- Top bar: brand + search + register button -->
 <header class="topbar">
@@ -849,6 +915,7 @@
     <button id="toggleAllGeomBtn" type="button" onclick="toggleAllPermitsOnMap()"><span>🌐</span>Afficher toutes les entités</button>
     <button id="fab-gps" type="button"><span>🧭</span>Guidage GPS</button>
     <button type="button" onclick="showWelcome(true)"><span>🏠</span>Page d'accueil</button>
+    <button type="button" onclick="mbaniLangPick()" translate="no"><span>🌐</span>Langue · Language</button>
     <button type="button" data-print><span>🖨️</span>Imprimer / PDF</button>
     <button type="button" data-list class="staff-only"><span>📄</span>Liste des bénéficiaires</button>
     <button type="button" data-dossiers class="staff-only"><span>📥</span>Dossiers déposés</button>
@@ -1151,7 +1218,7 @@
 <div id="welcome" role="dialog" aria-label="Accueil">
   <div class="wl-flagband" aria-hidden="true"><i></i><i></i><i></i></div>
   <header class="wl-top">
-    <div class="wl-brand"><div class="logo">MB</div><div><b>MBANI WebGIS</b><small>Hôtel de Ville de Yaoundé · v74</small></div></div>
+    <div class="wl-brand"><div class="logo">MB</div><div><b>MBANI WebGIS</b><small>Hôtel de Ville de Yaoundé · v83</small></div></div>
     <nav class="wl-steps" id="wl-steps">
       <button type="button" data-go="0"><i>1</i><span>Le Cameroun</span></button>
       <button type="button" data-go="1"><i>2</i><span>Patrimoine</span></button>
@@ -1179,12 +1246,16 @@
           </div>
           <div class="wl-anthems">
             <p class="wl-lbl">🎵 Hymne national · National Anthem</p>
-            <button type="button" class="wl-anthem" data-audio="audio/hymne-fr.mp3">🇫🇷 <span><i>« Ô Cameroun, berceau de nos ancêtres »</i></span></button>
-            <button type="button" class="wl-anthem" data-audio="audio/anthem-en.mp3">🇬🇧 <span><i>“O Cameroon, Cradle of our Forefathers”</i></span></button>
+            <button type="button" class="wl-anthem" data-audio="audio/hymne-fr.mp3"><b class="wl-lg" translate="no">FR</b> <span><i>« Ô Cameroun, berceau de nos ancêtres »</i></span></button>
+            <button type="button" class="wl-anthem" data-audio="audio/anthem-en.mp3"><b class="wl-lg" translate="no">EN</b> <span><i>“O Cameroon, Cradle of our Forefathers”</i></span></button>
+            <span style="flex-basis:100%;height:0"></span>
+            <button type="button" class="wl-lyr-btn" data-lyr="audio/hymne-fr.txt" translate="no">📜 Paroles (FR)</button>
+            <button type="button" class="wl-lyr-btn" data-lyr="audio/anthem-en.txt" translate="no">📜 Lyrics (EN)</button>
+            <div class="wl-lyrics" id="wl-lyrics" translate="no"></div>
           </div>
           <div class="wl-people">
-            <div class="wl-person"><span class="wl-emb">🇨🇲</span><div><b>S.E. Paul BIYA</b><small>Président de la République du Cameroun</small></div></div>
-            <div class="wl-person"><span class="wl-emb">🏛️</span><div><b>Luc MESSI ATANGANA</b><small>Maire de la Ville de Yaoundé</small></div></div>
+            <div class="wl-person"><span class="wl-emb"><img class="wl-photo" src="images/president.jpg" alt="S.E. Paul BIYA" onerror="this.remove()">🇨🇲</span><div><b>S.E. Paul BIYA</b><small>Président de la République du Cameroun</small></div></div>
+            <div class="wl-person"><span class="wl-emb"><img class="wl-photo" src="images/maire.jpg" alt="Luc MESSI ATANGANA" onerror="this.remove()">🏛️</span><div><b>Luc MESSI ATANGANA</b><small>Maire de la Ville de Yaoundé</small></div></div>
           </div>
         </div>
       </div>
@@ -1407,6 +1478,65 @@
     player.onended = function () { W.querySelectorAll('.wl-anthem').forEach(function (x) { x.classList.remove('on'); }); playing = null; };
   })();
 </script>
-<script src="app.js?v=72"></script>
+<script>
+  // ---- LANGUAGE: French (the language of the application) or English (automatic translation of every text,
+  // including the messages that appear later). The choice is kept on this browser. Names, numbers and
+  // coordinates marked translate="no" are left as they are.
+  (function () {
+    var KEY = 'mbani-lang';
+    function cookie(v) {
+      var exp = v ? '' : '; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+      document.cookie = 'googtrans=' + (v || '') + '; path=/' + exp;
+      try { var d = location.hostname.split('.').slice(-2).join('.'); if (d.indexOf('.') > 0) document.cookie = 'googtrans=' + (v || '') + '; path=/; domain=.' + d + exp; } catch (e) {}
+    }
+    function loadTranslator() {
+      if (window.google && window.google.translate) return;
+      window.gtInit = function () { new google.translate.TranslateElement({ pageLanguage: 'fr', includedLanguages: 'en,fr', autoDisplay: false }, 'gt-el'); };
+      var s = document.createElement('script'); s.src = 'https://translate.google.com/translate_a/element.js?cb=gtInit';
+      s.onerror = function () { console.warn('MBANI : traduction anglaise indisponible (pas d\'Internet ?)'); };
+      document.head.appendChild(s);
+    }
+    window.mbaniLang = function (l) {
+      var was = (function () { try { return localStorage.getItem(KEY); } catch (e) { return null; } })();
+      try { localStorage.setItem(KEY, l); } catch (e) {}
+      document.getElementById('lang-pick').classList.remove('open');
+      if (l === 'en') { cookie('/fr/en'); document.documentElement.lang = 'en'; if (was === 'fr' || (window.google && window.google.translate)) location.reload(); else loadTranslator(); }
+      else { cookie(''); document.documentElement.lang = 'fr'; if (was === 'en') location.reload(); }
+      var sw = document.getElementById('lang-sw'); if (sw) sw.textContent = '🌐 ' + (l === 'en' ? 'EN' : 'FR') + ' · Langue / Language ▾';
+    };
+    window.mbaniLangPick = function () {
+      var c = null; try { c = localStorage.getItem(KEY) || 'fr'; } catch (e) { c = 'fr'; }
+      document.querySelectorAll('#lang-pick .lp-btns button').forEach(function (b) { b.classList.toggle('cur', b.getAttribute('onclick').indexOf("'" + c + "'") > 0); });
+      document.getElementById('lang-pick').classList.add('open');
+    };
+    document.addEventListener('keydown', function (e) { if (e.key === 'Escape') document.getElementById('lang-pick').classList.remove('open'); });
+    var cur = null; try { cur = localStorage.getItem(KEY); } catch (e) {}
+    if (cur === 'en') { cookie('/fr/en'); document.documentElement.lang = 'en'; loadTranslator(); }
+    else if (cur === 'fr') cookie('');
+    // first visit: French (the language of the application); the choice is offered by the button at the top right
+    // quick switch on the welcome pages
+    var sw = document.createElement('button'); sw.id = 'lang-sw'; sw.type = 'button'; sw.setAttribute('translate', 'no');
+    sw.textContent = cur === 'en' ? '🌐 FR' : '🌐 EN';
+    sw.onclick = function () { mbaniLangPick(); };
+    sw.innerHTML = '🌐 ' + (cur === 'en' ? 'EN' : 'FR') + ' · Langue / Language ▾';
+    var sk = document.querySelector('#welcome .wl-skip');
+    if (sk) { var box = document.createElement('div'); box.style.cssText = 'display:flex;align-items:center;gap:0;flex-shrink:0'; sk.parentNode.insertBefore(box, sk); box.appendChild(sw); box.appendChild(sk); } else { var w = document.getElementById('welcome'); if (w) w.appendChild(sw); }
+  })();
+  // ---- ANTHEM in writing: the official text is read from the files audio/hymne-fr.txt and audio/anthem-en.txt
+  (function () {
+    var box = document.getElementById('wl-lyrics'), open = null;
+    document.querySelectorAll('.wl-lyr-btn').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var f = b.getAttribute('data-lyr');
+        if (open === f) { box.classList.remove('open'); open = null; return; }
+        open = f; box.classList.add('open'); box.textContent = '…';
+        fetch(f, { cache: 'no-cache' }).then(function (r) { if (!r.ok) throw 0; return r.text(); })
+          .then(function (t) { box.textContent = t.trim(); })
+          .catch(function () { box.innerHTML = 'Ajoutez le texte officiel dans le fichier <i>' + f + '</i> (texte simple, UTF-8, une ligne par vers).'; });
+      });
+    });
+  })();
+</script>
+<script src="app.js?v=79"></script>
 </body>
 </html>
