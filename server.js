@@ -347,7 +347,7 @@ const PERSONAL = ['proprietaire_nui', 'proprietaire_telephone', 'proprietaire_em
   'sexe', 'cni', 'co_owners', 'titre_foncier', 'num_tit_foncier_mère', 'num_tit_foncier_mere', 'title_rec_no', 'prop_cert_no',
   'prop_cert_date', 'qualite_demandeur', 'code_personnel'];
 // Version check: open /api/version in the browser to see which server.js is running
-app.get('/api/version', (req, res) => res.json({ version: 56, app: 'MBANI WebGIS', admin_configured: !!(process.env.ADMIN_USER && process.env.ADMIN_CODE), token_secret: !!process.env.TOKEN_SECRET }));
+app.get('/api/version', (req, res) => res.json({ version: 57, app: 'MBANI WebGIS', admin_configured: !!(process.env.ADMIN_USER && process.env.ADMIN_CODE), token_secret: !!process.env.TOKEN_SECRET }));
 
 app.get('/api/public/permits', (req, res) => sendPublicPermits(res));
 async function sendPublicPermits(res) {
@@ -1130,6 +1130,16 @@ const SCHEMA_SQL = [
      source VARCHAR(60)
    )`,
   `CREATE INDEX IF NOT EXISTS batiment_satellite_geom_idx ON batiment_satellite USING GIST (geom)`,
+  // roads seen on the satellite image but missing from the road layers: drawn by the staff in MBANI
+  `CREATE TABLE IF NOT EXISTS route_ajoutee (
+     id SERIAL PRIMARY KEY,
+     classe VARCHAR(12) NOT NULL CHECK (classe IN ('primary', 'secondary', 'tertiary')),
+     nom VARCHAR(120),
+     geom geometry(LineString, 32632) NOT NULL,
+     auteur VARCHAR(100),
+     date_ajout TIMESTAMPTZ NOT NULL DEFAULT now()
+   )`,
+  `CREATE INDEX IF NOT EXISTS route_ajoutee_geom_idx ON route_ajoutee USING GIST (geom)`,
   // ONE permit = ONE parcel with ONE OR SEVERAL buildings: the footprint column becomes MultiPolygon.
   // Runs once (nothing happens when the column is already MultiPolygon). superficie_calculee is computed
   // from geom, so it is removed and created again around the change. All in one block: all or nothing.
@@ -1926,15 +1936,70 @@ const roadGeom = (c) => `ST_Transform(ST_Force2D(${roadRaw(c)}), 32632)`;
 const roadFrom = (c) => `${qi(c.schema)}.${qi(c.table)} r`;
 const roadName = (c) => c.name ? `NULLIF(trim(r.${qi(c.name)}::text), '')` : 'NULL::text';
 
+// ---- ROADS ADDED BY HAND (table route_ajoutee, Supabase first, local database as fallback) ----
+async function addedCounts() {
+  try { const { r } = await docQuery(`SELECT classe, COUNT(*)::int AS n FROM route_ajoutee GROUP BY classe`); return Object.fromEntries(r.rows.map(x => [x.classe, x.n])); }
+  catch (e) { return {}; }
+}
+async function addedInBox(k, env) {
+  try {
+    const { r } = await docQuery(`SELECT id, nom, auteur, to_char(date_ajout, 'DD/MM/YYYY') AS le, ST_AsGeoJSON(ST_Transform(geom, 4326), 7) AS g
+        FROM route_ajoutee WHERE classe = $1 AND geom && ST_Transform(ST_MakeEnvelope($2, $3, $4, $5, 4326), 32632) LIMIT 2000`, [k, ...env]);
+    return r.rows.map(x => ({ type: 'Feature', properties: { name: x.nom, cls: k, added: true, id: x.id, by: x.auteur, on: x.le }, geometry: JSON.parse(x.g) }));
+  } catch (e) { return []; }
+}
+async function addedNearest(k, txt) {
+  try {
+    const { r } = await docQuery(`
+      WITH s AS (SELECT ST_Transform(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($1::text), 4326)), 32632) AS g)
+      SELECT a.id, a.nom AS name, ST_Distance(a.geom, s.g) AS d, ST_AsGeoJSON(ST_Transform(ST_ShortestLine(s.g, a.geom), 4326), 7) AS line
+        FROM route_ajoutee a, s WHERE a.classe = $2 ORDER BY a.geom <-> s.g LIMIT 6`, [txt, k]);
+    return r.rows.map(y => { const l = JSON.parse(y.line).coordinates; return { d: Number(y.d), name: y.name, from: l[0], at: l[l.length - 1], line: l, added: true }; }).sort((a, b) => a.d - b.d);
+  } catch (e) { return []; }
+}
+app.get('/api/roads/added', requireStaff, async (req, res) => {
+  try { const { r } = await docQuery(`SELECT id, classe, nom, auteur, date_ajout, ROUND(ST_Length(geom)::numeric, 1) AS longueur_m FROM route_ajoutee ORDER BY date_ajout DESC`); res.json(r.rows); }
+  catch (e) { res.status(500).json({ error: errText(e) }); }
+});
+// Body: { classe: 'primary'|'secondary'|'tertiary', nom, coords: [[lng, lat], ...] } (2 points or more)
+app.post('/api/roads/added', requireStaff, async (req, res) => {
+  const { classe, nom = null, coords } = req.body || {};
+  if (!ROAD_CLASSES[classe]) return res.status(400).json({ error: 'Type de route : primary, secondary ou tertiary.' });
+  if (!Array.isArray(coords) || coords.length < 2 || coords.length > 2000) return res.status(400).json({ error: 'Il faut au moins 2 points pour une route.' });
+  const pts = coords.map(p => [+(p && p[0]), +(p && p[1])]);
+  if (pts.some(([x, y]) => !Number.isFinite(x) || !Number.isFinite(y) || x < CMR.minLng || x > CMR.maxLng || y < CMR.minLat || y > CMR.maxLat)) return res.status(400).json({ error: 'Points hors du Cameroun.' });
+  try {
+    const { r, where } = await docQuery(`INSERT INTO route_ajoutee (classe, nom, geom, auteur)
+        VALUES ($1, $2, ST_Transform(ST_SetSRID(ST_GeomFromGeoJSON($3::text), 4326), 32632), $4)
+        RETURNING id, classe, nom, ROUND(ST_Length(geom)::numeric, 1) AS longueur_m`,
+      [classe, nom ? String(nom).trim().slice(0, 120) || null : null, JSON.stringify({ type: 'LineString', coordinates: pts }), String(req.user && req.user.name || '').slice(0, 100) || null]);
+    microClear();
+    logEvent(req, 'route ajoutée', null, `${ROAD_CLASSES[classe].label} ${nom || ''} (${r.rows[0].longueur_m} m)`);
+    res.status(201).json({ ...r.rows[0], where });
+  } catch (e) { res.status(500).json({ error: 'Enregistrement de la route impossible', details: errText(e) }); }
+});
+app.delete('/api/roads/added/:id', requireAdmin, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  try {
+    const { r } = await docQuery('DELETE FROM route_ajoutee WHERE id = $1 RETURNING id, classe, nom', [id]);
+    if (!r.rows.length) return res.status(404).json({ error: 'Route introuvable' });
+    microClear();
+    logEvent(req, 'route supprimée', null, `${r.rows[0].classe} ${r.rows[0].nom || ''}`);
+    res.json({ deleted: id });
+  } catch (e) { res.status(500).json({ error: errText(e) }); }
+});
+
 app.get('/api/roads/info', async (req, res) => {
   if (req.query.refresh) microClear();
   const src = await roadSource(!!req.query.refresh);
+  const added = await addedCounts();
   res.json({
     database: src.where,
     limited_to: src.mask ? src.mask.table : 'aucune limite (toutes les routes)',
     classes: Object.fromEntries(Object.entries(src.classes).map(([k, c]) => [k, { label: ROAD_CLASSES[k].label, table: `${c.schema}.${c.table}`, filter: c.where, name_column: c.name, srid: c.srid, srid_used: c.use, corrected: c.fix, rows: c.rows, centre: c.centre, note: c.note }])),
+    added,
     errors: src.errors && src.errors.length ? src.errors : undefined,
-    message: Object.keys(src.classes).length ? undefined : 'Aucune table de routes trouvée (ni en local ni dans Supabase). ' + ((src.errors || []).join(' | ') || 'Voir les variables ROADS_* dans server.js.')
+    message: Object.keys(src.classes).length || Object.keys(added).length ? undefined : 'Aucune table de routes trouvée (ni en local ni dans Supabase). ' + ((src.errors || []).join(' | ') || 'Voir les variables ROADS_* dans server.js.')
   });
 });
 
@@ -1948,7 +2013,11 @@ app.get('/api/roads', async (req, res) => {
   try {
     const src = await roadSource();
     const c = src.classes[k];
-    if (!c) return res.status(503).json({ error: 'Table des routes introuvable pour le moment' + ((src.errors || []).length ? ' : ' + src.errors.join(' | ') : ''), available: Object.keys(src.classes) });
+    const extra = await addedInBox(k, env);
+    if (!c) {
+      if (extra.length) return res.json({ type: 'FeatureCollection', features: extra });
+      return res.status(503).json({ error: 'Table des routes introuvable pour le moment' + ((src.errors || []).length ? ' : ' + src.errors.join(' | ') : ''), available: Object.keys(src.classes) });
+    }
     const use = c.use > 0 ? c.use : 32632;
     const bbox = `${roadRaw(c)} && ST_Transform(ST_MakeEnvelope($1, $2, $3, $4, 4326), ${use})`;
     const filt = c.where ? 'AND ' + c.where.replace(/"([^"]+)"::text/, 'r."$1"::text') : '';
@@ -1963,7 +2032,7 @@ app.get('/api/roads', async (req, res) => {
       SELECT ${roadName(c)} AS name, ST_AsGeoJSON(ST_Transform(ST_SimplifyPreserveTopology(${roadGeom(c)}, $5), 4326), 6) AS g
         FROM ${roadFrom(c)} WHERE ${bbox} ${filt} LIMIT 6000`, [...env, tol]);
     res.set('Cache-Control', 'public, max-age=600');
-    res.json({ type: 'FeatureCollection', features: r.rows.filter(x => x.g && !/"coordinates":\[\]/.test(x.g)).map(x => ({ type: 'Feature', properties: { name: x.name, cls: k }, geometry: JSON.parse(x.g) })) });
+    res.json({ type: 'FeatureCollection', features: r.rows.filter(x => x.g && !/"coordinates":\[\]/.test(x.g)).map(x => ({ type: 'Feature', properties: { name: x.name, cls: k }, geometry: JSON.parse(x.g) })).concat(extra) });
   } catch (e) {
     logOnce('Roads Query Error:' + errText(e), 'Roads Query Error:', errText(e));
     res.status(500).json({ error: 'Lecture des routes impossible', details: errText(e) });
@@ -1980,11 +2049,19 @@ app.post('/api/roads/distance', async (req, res) => {
   const want = (Array.isArray(req.body.classes) && req.body.classes.length ? req.body.classes : Object.keys(ROAD_CLASSES)).filter(k => ROAD_CLASSES[k]);
   try {
     const src = await roadSource();
-    if (!Object.keys(src.classes).length) return res.status(503).json({ error: 'Le serveur ne trouve pas les tables des routes pour le moment' + ((src.errors || []).length ? ' : ' + src.errors.join(' | ') : '') + '. Réessayez.' });
+    const added = await addedCounts();
+    if (!Object.keys(src.classes).length && !Object.keys(added).length) return res.status(503).json({ error: 'Le serveur ne trouve pas les tables des routes pour le moment' + ((src.errors || []).length ? ' : ' + src.errors.join(' | ') : '') + '. Réessayez.' });
     const out = {};
     await Promise.all(want.map(async (k) => {
       const c = src.classes[k];
-      if (!c) { out[k] = null; return; }
+      const add = added[k] ? await addedNearest(k, txt) : [];
+      const merge = (o) => {                   // the roads drawn by hand compete with the roads of the layer
+        if (!add.length) return o;
+        const cands = ((o && o.cands) || []).concat(add.map(({ line, ...y }) => y)).sort((a, b) => a.d - b.d).slice(0, 8);
+        if (!o || add[0].d < o.d) return { label: ROAD_CLASSES[k].label, d: add[0].d, name: add[0].name, line: add[0].line, added: true, cands };
+        return { ...o, cands };
+      };
+      if (!c) { out[k] = merge(null); return; }
       const use = c.use > 0 ? c.use : 32632;
       const target = `ST_Transform(s.g, ${use})`;
       const conds = [];
@@ -1999,10 +2076,10 @@ app.post('/api/roads/distance', async (req, res) => {
           FROM c, s ORDER BY 2 LIMIT 8`, src.mask ? [txt, src.mask.geojson] : [txt]);
       const x = r.rows[0];
       // the nearest road, and the nearest points of the other close roads (candidates for a distance by the road network)
-      out[k] = x ? { label: ROAD_CLASSES[k].label, d: Number(x.d), name: x.name, line: JSON.parse(x.line).coordinates,
-        cands: r.rows.map(y => { const l = JSON.parse(y.line).coordinates; return { d: Number(y.d), name: y.name, from: l[0], at: l[l.length - 1] }; }) } : null;
+      out[k] = merge(x ? { label: ROAD_CLASSES[k].label, d: Number(x.d), name: x.name, line: JSON.parse(x.line).coordinates,
+        cands: r.rows.map(y => { const l = JSON.parse(y.line).coordinates; return { d: Number(y.d), name: y.name, from: l[0], at: l[l.length - 1] }; }) } : null);
     }));
-    res.json({ database: src.where, available: Object.keys(src.classes), roads: out });
+    res.json({ database: src.where, available: [...new Set(Object.keys(src.classes).concat(Object.keys(added)))], roads: out });
   } catch (e) {
     logOnce('Road Distance Error:' + errText(e), 'Road Distance Error:', errText(e));
     res.status(/geojson|parse/i.test(e.message) ? 400 : 500).json({ error: 'Mesure de distance impossible', details: errText(e) });
