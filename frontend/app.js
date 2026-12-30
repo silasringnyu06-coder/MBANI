@@ -97,7 +97,13 @@ function setDataStatus(msg, type = '') {
   const el = $('data-status');
   if (el) { el.className = msg ? 'data-status show ' + type : 'data-status'; el.textContent = msg || ''; }
 }
-window.addEventListener('error', (e) => setDataStatus('⚠️ ' + e.message, 'error'));
+// errors of OUR code are shown on screen. « Script error. » carries no detail: it comes from a script of another
+// site (the automatic translator of Google, a map library…), the map keeps working, so it only goes to the console.
+window.addEventListener('error', (e) => {
+  const fromUs = !!e.filename && e.filename.startsWith(location.origin);
+  if (!e.message || /^Script error\.?$/i.test(e.message) || (e.filename && !fromUs)) { console.warn('Erreur d\'un script externe (ignorée) :', e.message, e.filename || '', e.lineno || ''); return; }
+  setDataStatus('⚠️ ' + e.message + (e.lineno ? ` (ligne ${e.lineno})` : ''), 'error');
+});
 
 // ---------- 2. Projections (WGS84 <-> UTM 32N) ----------
 proj4.defs('EPSG:32632', '+proj=utm +zone=32 +datum=WGS84 +units=m +no_defs');
@@ -106,6 +112,10 @@ const toWGS = (x, y) => proj4('EPSG:32632', 'EPSG:4326', [x, y]);
 // Cameroon lies on two UTM zones: 32N (west of 12°E, Yaoundé) and 33N (east of 12°E). Plans may use either.
 proj4.defs('EPSG:32633', '+proj=utm +zone=33 +datum=WGS84 +units=m +no_defs');
 const toWGS33 = (x, y) => proj4('EPSG:32633', 'EPSG:4326', [x, y]);
+// Some surveyors' software uses a Transverse Mercator centred on 12° E (the border of zones 32 and 33) with the
+// UTM settings (k = 0.9996, X0 = 500 000 m). In Yaoundé its X is about 440 000 m instead of 777 000 m: read and converted too.
+proj4.defs('MBANI:TM12', '+proj=tmerc +lat_0=0 +lon_0=12 +k=0.9996 +x_0=500000 +y_0=0 +datum=WGS84 +units=m +no_defs');
+const toWGS12 = (x, y) => proj4('MBANI:TM12', 'EPSG:4326', [x, y]);
 const isUTM = (x, y) => Math.abs(x) > 180 || Math.abs(y) > 90;
 const fmtUTM = (lng, lat) => { const [x, y] = toUTM(lng, lat); return `${x.toFixed(1)} E, ${y.toFixed(1)} N`; };
 
@@ -236,6 +246,8 @@ function checkZoningCompliance(r) {
   }
   if (r.setback_ok === false) issues.push(`Front setback (${r.recul_voies_publiques || 0}m) violates urban certificate minimum (${r.retrait_minimal_m}m)`);
   const ok = !issues.length;
+  if (permCancelled(r)) return { isCompliant: ok, zoneUsed: zone, issuesList: issues, cancelled: true,
+    badgeHTML: `<span style="background:#475569;color:#fff;padding:3px 8px;border-radius:4px;font-weight:bold;font-size:11px;white-space:nowrap;">🚫 PERMIS ANNULÉ</span>` };
   return {
     isCompliant: ok, zoneUsed: zone, issuesList: issues,
     badgeHTML: `<span style="background:${ok ? '#2ecc71' : '#e74c3c'};color:#fff;padding:3px 8px;border-radius:4px;font-weight:bold;font-size:11px;white-space:nowrap;">${ok ? 'Compliant' : 'Non-Compliant'} (${zone})</span>`
@@ -481,6 +493,13 @@ const STYLE = {
   parcel: { color: '#00d2ff', weight: 3, fillColor: '#00d2ff', fillOpacity: .25 },
   building: { color: '#ffea00', weight: 2, fillColor: '#ffab00', fillOpacity: .65 }
 };
+// a permit withdrawn by the Mayor (or cancelled) stays on the map, grey and dashed
+const permCancelled = (r) => !!(r && (r.date_annulation || r.statut_permis === 'Annulé'));
+const STYLE_CANCEL = {
+  parcel: { color: '#64748b', weight: 2.5, dashArray: '6 5', fillColor: '#94a3b8', fillOpacity: .15 },
+  building: { color: '#475569', weight: 2, dashArray: '4 4', fillColor: '#94a3b8', fillOpacity: .45 }
+};
+const cancelBanner = (r) => permCancelled(r) ? `<div style="background:#fee2e2;color:#991b1b;border-radius:6px;padding:5px 8px;margin:4px 0;font-weight:700">🚫 PERMIS ANNULÉ${r.date_annulation ? ' le ' + esc(fmtDay(fullDate(r.date_annulation)) || r.date_annulation) : ''}${r.motif_annulation ? `<div style="font-weight:400">${esc(r.motif_annulation)}</div>` : ''}</div>` : '';
 const geojsonGroup = L.featureGroup().addTo(map);       // permits on the map
 const trackingLayerGroup = L.layerGroup().addTo(map);   // GPS marker, halo, step dot
 const layersMap = {};  // permit key -> feature group (with .kinds, .bnds, .kb, .land)
@@ -655,7 +674,7 @@ document.querySelectorAll('#layer-mode button').forEach(b => b.onclick = () => s
 // Building popup: permit summary
 function popupHTML(title, color, r, comp, raw, idx) {
   const c = centroidUTM(raw);
-  return `<div style="font-size:13px;"><strong style="color:${color};font-size:14px;">${title}</strong><br>
+  return `<div style="font-size:13px;"><strong style="color:${color};font-size:14px;">${title}</strong><br>${cancelBanner(r)}
     <strong>Permit:</strong> ${na(r.numero_permis)}<br><strong>Propriétaire:</strong> ${esc(holderOf(r))}${DOCS.counts[r.permis_id] ? ` · 📎 ${DOCS.counts[r.permis_id]}` : ''}<br>
     <strong>Zoning:</strong> ${comp.badgeHTML}<br><strong>Center UTM X:</strong> ${c.x} m E<br><strong>Center UTM Y:</strong> ${c.y} m N<br><br>
     <a href="#" onclick="showDetails(${idx}); return false;">View Details</a></div>`;
@@ -706,7 +725,7 @@ function renderTableAndMap(data) {
     ].forEach(([raw, kind, title, color]) => {
       const geo = raw && toWGS84Geom(raw);
       if (!geo) return;
-      const l = L.geoJSON(geo, { style: STYLE[kind], pane: PANE[kind] });
+      const l = L.geoJSON(geo, { style: (permCancelled(r) ? STYLE_CANCEL : STYLE)[kind], pane: PANE[kind] });
       if (kind === 'parcel' && r.parcelle_id) l.on('click', () => fetchAndShowParcelDiagnostic(r.parcelle_id, l, idx));
       else l.bindPopup(popupHTML(title, color, r, comp, raw, idx));
       g.kinds[kind].push(l);
@@ -912,7 +931,7 @@ function docPanelHTML(t, canAdd = isStaffUser()) {
     <div class="doc-form">
       <div class="doc-form-title">Ajouter un document scanné au dossier de <b>${esc(t.name || '')}</b></div>
       <div class="doc-row">
-        <label>Type de document<select id="doc-type">${DOCS.types.map(t => `<option>${esc(t)}</option>`).join('')}</select></label>
+        <label>Type de document<select id="doc-type">${DOCS.types.map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('')}</select></label>
         <label>Agent (nom)<input id="doc-author" maxlength="100" placeholder="ex. MBANI S." value="${esc(ss.get('mbani_agent') || AUTH.name || '')}"></label>
       </div>
       <label class="doc-wide">Commentaire (facultatif)<input id="doc-comment" maxlength="300" placeholder="ex. arrêté signé par le Maire, page 1/2"></label>
@@ -1039,7 +1058,7 @@ function pendPanelHTML() {
   return `<div class="doc-form">
       <div class="doc-form-title">Joignez dès maintenant les pièces scannées : elles seront archivées avec le dossier quand vous cliquerez sur <b>💾 Enregistrer le dossier</b>.</div>
       <div class="doc-row">
-        <label>Type de document<select id="pd-type">${DOCS.types.map(t => `<option>${esc(t)}</option>`).join('')}</select></label>
+        <label>Type de document<select id="pd-type">${DOCS.types.map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join('')}</select></label>
         <label>Agent (nom)<input id="doc-author" maxlength="100" placeholder="ex. MBANI S." value="${esc(ss.get('mbani_agent') || AUTH.name || '')}"></label>
       </div>
       <label class="doc-wide">Commentaire (facultatif)<input id="pd-comment" maxlength="300" placeholder="ex. titre foncier, page 1/2"></label>
@@ -1125,7 +1144,172 @@ function decisionPanelHTML(r) {
       <div><span>Date de délivrance</span>${dec ? fmtDay(dec) : 'N/A'}</div>
       <div><span>Délai de traitement</span>${wait !== null && wait >= 0 ? wait + ' jour(s)' : '—'}</div>
       ${d ? `<div class="dec-motif"><span>Dossier d'origine</span>${esc(d.numero_dossier || '')}${isStaffUser() ? ` · <a href="#" onclick="openDossiers(${d.dossier_id}); return false;">ouvrir le dossier</a>` : ''}</div>` : ''}
-    </div>`;
+    </div>${permEditPanelHTML(r)}${cancelPanelHTML(r)}`;
+}
+// ---------- Correcting a permit already granted (administrator) ----------
+// Every field of the permit, its propriétaire and its parcel can be corrected later (typing error, new
+// information…). The server keeps the old and the new values (historique) and updates the file of origin.
+function permEditPanelHTML(r) {
+  if (!isAdmin() || !r.permis_id || r._public) return '';
+  return `<div style="margin-top:12px;border-top:1px dashed #cbd5e1;padding-top:10px">
+      <button class="doc-btn" type="button" onclick="permEditForm(${r.permis_id})">✏️ Corriger la fiche complète (tous les champs)</button>
+      <button class="doc-btn" type="button" onclick="permHistory(${r.permis_id})">🕘 Historique des corrections</button>
+      <div id="pe-form-${r.permis_id}" style="display:none;margin-top:8px"></div>
+      <div id="pe-st-${r.permis_id}" style="margin-top:6px"></div></div>`;
+}
+// nice labels for the usual columns; any other column is shown with its own name
+const PE_NAMES = { numero_permis: 'N° du permis *', arrete_number: "N° de l'arrêté", issue_date: 'Date de délivrance', date_depot: 'Date de dépôt',
+  expiry_date: "Date d'expiration", commission_date: 'Date de la commission', nature_travaux: 'Nature des travaux', usage_bati: 'Usage du bâti',
+  nombre_planchers: 'Nombre de niveaux', etages_hors_sol: 'Étages hors sol', etages_sous_sol: 'Étages sous-sol', hauteur_construction: 'Hauteur (m)',
+  architecte_responsable: 'Architecte', architect_onac_no: 'N° ONAC architecte', building_cost: 'Coût du bâtiment', cout_total_projet: 'Coût total du projet',
+  nombre_places_parkings: 'Places de parking', recul_voies_publiques: 'Recul / voies publiques (m)', recul_limites_separatives: 'Recul / limites séparatives (m)',
+  title_rec_no: 'N° titre / reçu', input_database_date: 'Date de saisie', status: 'Statut', nom_complet: 'Nom complet', telephone: 'Téléphone', nui: 'NUI',
+  cni: 'CNI', email: 'E-mail', adresse: 'Adresse', sexe: 'Sexe', nationalite: 'Nationalité', plot_no: 'N° de lot / plot', titre_foncier: 'Titre foncier',
+  quartier: 'Quartier', lieu_dit: 'Lieu-dit', cadastral_area: 'Superficie cadastrale', arrondissement: 'Arrondissement', lotissement: 'Lotissement',
+  servitudes: 'Servitudes', num_lot: 'N° du lot', co_owners: 'Copropriétaires', prop_cert_no: 'N° certificat de propriété', prop_cert_date: 'Date certificat de propriété',
+  cu_number: 'N° du certificat', num_dossier: 'N° du dossier CU', date_demande: 'Date de la demande', date_delivrance: 'Date de délivrance',
+  date_expiration: "Date d'expiration", code_zone: 'Code de la zone', nom_zone: 'Nom de la zone', statut: 'Statut' };
+const peLabel = (k) => PE_NAMES[k] || (k.charAt(0).toUpperCase() + k.slice(1)).replace(/_/g, ' ');
+const PE_GROUP_TITLES = {};
+async function permEditForm(id) {
+  const f = $('pe-form-' + id), st = $('pe-st-' + id);
+  if (!f) return;
+  if (f.style.display === '' && f.innerHTML) { f.style.display = 'none'; f.innerHTML = ''; return; }
+  st.innerHTML = '⏳ Lecture de la fiche complète…';
+  let groups;
+  try { groups = await apiJSON(`/api/permits/${id}/fiche`); } catch (e) { st.innerHTML = `<span style="color:#b91c1c">❌ ${esc(e.message)}</span>`; return; }
+  st.innerHTML = '';
+  const r = globalPermitData.find(x => x.permis_id === id) || {};
+  const show = (c) => { const v = c.value; if (v === null || v === undefined) return ''; if (c.kind === 'date') return isoDay(v); if (c.kind === 'bool') return v ? 'true' : 'false'; return String(v); };
+  const input = (g, c) => {
+    const v = show(c), at = `data-g="${g.key}" data-k="${esc(c.name)}" data-o="${esc(v)}"`;
+    if (c.kind === 'bool') return `<select ${at} style="width:100%"><option value=""${v === '' ? ' selected' : ''}>—</option><option value="true"${v === 'true' ? ' selected' : ''}>Oui</option><option value="false"${v === 'false' ? ' selected' : ''}>Non</option></select>`;
+    if (c.kind === 'text' && (!c.maxlen || c.maxlen > 200)) return `<textarea ${at} rows="2" style="width:100%">${esc(v)}</textarea>`;
+    const type = c.kind === 'date' ? 'date' : c.kind === 'num' ? 'number' : 'text';
+    return `<input ${at} type="${type}"${type === 'number' ? ' step="any"' : ''}${c.maxlen ? ` maxlength="${c.maxlen}"` : ''} value="${esc(v)}" style="width:100%">`;
+  };
+  groups.forEach(g => { PE_GROUP_TITLES[g.key] = g.title; });
+  f.style.display = '';
+  f.innerHTML = `<input type="search" placeholder="🔎 Chercher un champ (ex. téléphone, titre, hauteur)…" oninput="permEditFilter(${id}, this.value)" style="width:100%;margin-bottom:6px">`
+    + groups.map(g => `<fieldset class="pe-set" style="border:1px solid #e2e8f0;border-radius:8px;margin:6px 0;padding:6px 10px">
+      <legend><b>${esc(g.title)}</b>${g.linked ? '' : ' <small class="doc-muted">(aucun encore : remplissez au moins le nom pour le créer)</small>'}</legend>
+      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:6px 10px">
+      ${g.cols.map(c => `<label class="pe-f" data-s="${esc((peLabel(c.name) + ' ' + c.name).toLowerCase())}" style="font-size:12px">${esc(peLabel(c.name))}${input(g, c)}</label>`).join('')}
+      </div></fieldset>`).join('')
+    + `<div class="doc-muted" style="margin:4px 0">Tous les champs de la fiche peuvent être corrigés. Seuls les champs modifiés sont enregistrés ; l'ancienne valeur est gardée dans l'historique.${r.dossier_id ? ' Le dossier d\'origine est mis à jour aussi.' : ''} La parcelle et le bâtiment (bornes) se corrigent dans le dossier d'origine ou dans QGIS.</div>
+    <button class="doc-btn doc-btn-main" type="button" onclick="permEditSave(${id})">💾 Enregistrer les corrections</button>
+    <button class="doc-btn" type="button" onclick="permEditForm(${id})">Fermer</button>`;
+}
+function permEditFilter(id, q) {
+  q = q.trim().toLowerCase();
+  document.querySelectorAll(`#pe-form-${id} .pe-f`).forEach(l => { l.style.display = !q || l.dataset.s.includes(q) ? '' : 'none'; });
+}
+async function permEditSave(id) {
+  const st = $('pe-st-' + id), body = {};
+  let n = 0;
+  document.querySelectorAll(`#pe-form-${id} [data-k]`).forEach(i => {
+    const v = i.value.trim();
+    if (v !== i.dataset.o) { (body[i.dataset.g] = body[i.dataset.g] || {})[i.dataset.k] = v; n++; }
+  });
+  if (!n) { st.innerHTML = '<span class="doc-muted">Aucun changement.</span>'; return; }
+  if (body.permis && 'numero_permis' in body.permis && !body.permis.numero_permis) { st.innerHTML = '<span style="color:#b91c1c">❌ Le N° du permis ne peut pas être vide.</span>'; return; }
+  if (body.proprietaire && 'nom_complet' in body.proprietaire && !body.proprietaire.nom_complet) { st.innerHTML = '<span style="color:#b91c1c">❌ Le nom du propriétaire ne peut pas être vide.</span>'; return; }
+  st.innerHTML = '⏳ Enregistrement…';
+  try {
+    const j = await apiJSON(`/api/permits/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (DOS.loaded) loadDossiers && loadDossiers().catch(() => {});
+    permRefreshAfter(id, `✅ ${j.changed || 0} correction(s) enregistrée(s) dans Supabase.${(j.notes || []).map(x => '<br><small>' + esc(x) + '</small>').join('')}`);
+  } catch (e) { st.innerHTML = `<span style="color:#b91c1c">❌ ${esc(e.message)}</span>`; }
+}
+async function permHistory(id) {
+  const st = $('pe-st-' + id); if (!st) return;
+  st.innerHTML = '⏳…';
+  try {
+    const rows = await apiJSON(`/api/permits/${id}/modifications`);
+    if (!rows.length) { st.innerHTML = '<span class="doc-muted">Aucune correction enregistrée pour ce permis.</span>'; return; }
+    st.innerHTML = '<div style="max-height:260px;overflow:auto;font-size:12px">' + rows.map(m => `<div style="border-bottom:1px solid #e2e8f0;padding:4px 0">
+      <b>${esc(fmtDay(fullDate(m.date_modif)) || '')}</b> · ${esc(m.auteur || '')}<br>
+      ${Object.keys(m.apres || {}).map(k => `${esc((PE_GROUP_TITLES[k.split('.')[0]] || { permis: 'Permis', proprietaire: 'Propriétaire', terrain: 'Propriétaire du terrain', personne: 'Demandeur', parcelle: 'Parcelle', cu: 'Certificat d\'urbanisme' }[k.split('.')[0]] || '') + ' – ' + peLabel(k.split('.').slice(1).join('.')))} : <s style="color:#991b1b">${esc(String((m.avant || {})[k] ?? '—'))}</s> → <b style="color:#166534">${esc(String(m.apres[k] ?? '—'))}</b>`).join('<br>')}</div>`).join('') + '</div>';
+  } catch (e) { st.innerHTML = `<span style="color:#b91c1c">❌ ${esc(e.message)}</span>`; }
+}
+// ---- cancel a permit already granted (administrator) ----
+function cancelPanelHTML(r) {
+  const off = permCancelled(r), id = r.permis_id, fromFile = !!r.dossier_id;
+  let h = off ? `<div style="margin-top:10px;background:#fee2e2;border:1px solid #fca5a5;border-radius:10px;padding:10px 12px;color:#7f1d1d">
+      <b style="font-size:15px">🚫 Permis annulé${r.date_annulation ? ' le ' + esc(fmtDay(fullDate(r.date_annulation)) || r.date_annulation) : ''}</b>
+      ${r.motif_annulation ? `<div style="margin-top:4px"><b>Motif :</b> ${esc(r.motif_annulation)}</div>` : ''}
+      ${r.arrete_annulation ? `<div><b>Arrêté / décision :</b> ${esc(r.arrete_annulation)}</div>` : ''}
+      ${r.annule_par ? `<div class="doc-muted">Enregistré par ${esc(r.annule_par)}</div>` : ''}</div>` : '';
+  if (!isAdmin()) return h;
+  if (off) return h + `<div style="margin-top:8px"><button class="doc-btn" type="button" onclick="permRestore(${id})">↺ Rétablir le permis (annuler l'annulation)</button> <span id="pc-st-${id}"></span></div>`;
+  return h + `<div style="margin-top:12px;border-top:1px dashed #cbd5e1;padding-top:10px">
+      <b>Annuler ce permis</b> <small class="doc-muted">(administrateur)</small>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+        <button class="doc-btn dos-refuse" type="button" onclick="permCancelForm(${id}, 'retrait')">🚫 Retirer / annuler le permis (décision du Maire)</button>
+        ${fromFile ? `<button class="doc-btn" type="button" onclick="permCancelForm(${id}, 'erreur')">↩️ Annuler l'accord (erreur de saisie)</button>` : ''}
+      </div>
+      <div id="pc-form-${id}" style="display:none;margin-top:8px"></div>
+      <div id="pc-st-${id}" style="margin-top:6px"></div></div>`;
+}
+function permCancelForm(id, kind) {
+  const f = $('pc-form-' + id); if (!f) return;
+  const today = new Date().toISOString().slice(0, 10);
+  f.style.display = '';
+  f.innerHTML = kind === 'retrait'
+    ? `<div class="doc-muted" style="margin-bottom:6px">Le permis reste dans la base, marqué <b>ANNULÉ</b> (gris et pointillé sur la carte, retiré des statistiques des permis accordés). Il pourra être rétabli.</div>
+       <label>Date de l'annulation <input type="date" id="pc-date-${id}" value="${today}"></label>
+       <label style="display:block;margin-top:6px">N° de l'arrêté / de la décision <small>(facultatif)</small><input id="pc-arr-${id}" style="width:100%" maxlength="60"></label>
+       <label style="display:block;margin-top:6px">Motif <textarea id="pc-mot-${id}" rows="2" style="width:100%" maxlength="500" placeholder="ex. construction hors des limites de la parcelle, fausse déclaration, demande du Maire…"></textarea></label>
+       <button class="doc-btn dos-refuse" type="button" style="margin-top:6px" onclick="permCancel(${id})">🚫 Confirmer l'annulation du permis</button>`
+    : `<div class="doc-muted" style="margin-bottom:6px">À utiliser si le permis a été accordé <b>par erreur</b>. Le permis (et la parcelle créée depuis les bornes du dossier) sont retirés du registre des permis ; une copie complète est gardée. Le dossier revient <b>« En attente »</b> avec toutes ses données et ses documents, pour être décidé à nouveau.</div>
+       <label style="display:block">Motif <textarea id="pc-mot-${id}" rows="2" style="width:100%" maxlength="500" placeholder="ex. mauvais N° de permis saisi, mauvais dossier accordé…"></textarea></label>
+       <button class="doc-btn" type="button" style="margin-top:6px" onclick="permUndo(${id})">↩️ Confirmer : annuler l'accord</button>`;
+  setTimeout(() => $('pc-mot-' + id) && $('pc-mot-' + id).focus(), 50);
+}
+async function permCancel(id) {
+  const st = $('pc-st-' + id), motif = $('pc-mot-' + id).value.trim();
+  if (!motif) { st.innerHTML = '<span style="color:#b91c1c">❌ Indiquez le motif.</span>'; return; }
+  const r = globalPermitData.find(x => x.permis_id === id);
+  if (!confirm(`Annuler le permis ${r ? r.numero_permis : id} ?`)) return;
+  st.innerHTML = '⏳ Enregistrement…';
+  try {
+    const j = await apiJSON(`/api/permits/${id}/annuler`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ motif, date: $('pc-date-' + id).value, arrete: $('pc-arr-' + id).value.trim() }) });
+    globalPermitData.filter(x => x.permis_id === id).forEach(x => Object.assign(x, { date_annulation: j.date_annulation, motif_annulation: j.motif_annulation, arrete_annulation: j.arrete_annulation, annule_par: j.annule_par, statut_permis: 'Annulé' }));
+    permRefreshAfter(id, `✅ Permis ${esc(j.numero_permis || '')} annulé.`);
+  } catch (e) { st.innerHTML = `<span style="color:#b91c1c">❌ ${esc(e.message)}</span>`; }
+}
+async function permRestore(id) {
+  const st = $('pc-st-' + id);
+  if (!confirm('Rétablir ce permis (il redevient un permis délivré valable) ?')) return;
+  st.innerHTML = '⏳…';
+  try {
+    await apiJSON(`/api/permits/${id}/retablir`, { method: 'POST' });
+    globalPermitData.filter(x => x.permis_id === id).forEach(x => Object.assign(x, { date_annulation: null, motif_annulation: null, arrete_annulation: null, annule_par: null, statut_permis: 'Délivré' }));
+    permRefreshAfter(id, '✅ Permis rétabli.');
+  } catch (e) { st.innerHTML = `<span style="color:#b91c1c">❌ ${esc(e.message)}</span>`; }
+}
+async function permUndo(id) {
+  const st = $('pc-st-' + id), motif = $('pc-mot-' + id).value.trim();
+  if (!motif) { st.innerHTML = '<span style="color:#b91c1c">❌ Indiquez le motif.</span>'; return; }
+  const r = globalPermitData.find(x => x.permis_id === id);
+  if (!confirm(`Annuler l'accord du permis ${r ? r.numero_permis : id} ?\n\nLe permis sera retiré du registre des permis (une copie est gardée) et le dossier reviendra « En attente ».`)) return;
+  st.innerHTML = '⏳ Annulation de l\'accord…';
+  try {
+    const j = await apiJSON(`/api/permits/${id}/annuler-accord`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ motif }) });
+    if (j.dossier) { const k = DOS.list.findIndex(x => x.dossier_id === j.dossier.dossier_id); if (k >= 0) DOS.list[k] = j.dossier; else DOS.list.push(j.dossier); }
+    closeModal();
+    await loadBuildingPermit();
+    renderDossierLayer(); updateDossierCount(); if (analysisOpen()) refreshAnalysis();
+    setDataStatus(`↩️ Accord annulé : le dossier ${j.dossier ? esc(j.dossier.numero_dossier || '') : ''} est de nouveau « En attente »${j.parcel_removed ? ' (parcelle retirée aussi)' : ''}.`, 'ok');
+    setTimeout(() => setDataStatus(''), 7000);
+  } catch (e) { st.innerHTML = `<span style="color:#b91c1c">❌ ${esc(e.message)}</span>`; }
+}
+// redraw the map, the table and the open details after a change
+function permRefreshAfter(id, msg) {
+  try { const keep = globalPermitData.findIndex(x => x.permis_id === id); loadBuildingPermit().then(() => { const i = globalPermitData.findIndex(x => x.permis_id === id); if (i >= 0) showDetails(i); setHTML('pc-st-' + id, `<span style="color:#15803d">${msg}</span>`); }); }
+  catch (e) {}
+  if (analysisOpen()) refreshAnalysis();
 }
 
 // ---------- 9d. Register of files received (separate from the authorised permits) ----------
@@ -1216,7 +1400,7 @@ function renderDossierList() {
     </div>
     <div class="dos-tools">
       <input id="dos-q" type="search" placeholder="N° de dossier, nom, quartier, titre foncier, CNI…" value="${esc(f.q)}">
-      <select id="dos-annee"><option value="all">Toutes les années</option>${yrs.map(y => `<option${String(y) === f.annee ? ' selected' : ''}>${y}</option>`).join('')}</select>
+      <select id="dos-annee"><option value="all">Toutes les années</option>${yrs.map(y => `<option value="${y}"${String(y) === f.annee ? ' selected' : ''}>${y}</option>`).join('')}</select>
       <select id="dos-arr"><option value="all">Tous les arrondissements</option>${[1, 2, 3, 4, 5, 6, 7].map(n => `<option value="${n}"${String(n) === f.arr ? ' selected' : ''}>Yaoundé ${n}</option>`).join('')}</select>
       <button class="doc-btn doc-btn-main" type="button" onclick="openDossier('new')">➕ Nouveau dossier</button>
     </div>
@@ -1250,7 +1434,7 @@ const DOS_FORM = [
 const NATURES = ['Construction neuve', 'Extension', 'Surélévation', 'Réhabilitation', 'Clôture', 'Démolition / reconstruction'];
 function fieldHTML([k, label, type], d, ro) {
   const v = d[k] ?? '', dis = ro ? ' disabled' : '';
-  if (type === 'arr') return `<label>${label}<select id="df-${k}"${dis}><option value="">—</option>${[1, 2, 3, 4, 5, 6, 7].map(n => `<option${v === 'Yaoundé ' + n ? ' selected' : ''}>Yaoundé ${n}</option>`).join('')}</select></label>`;
+  if (type === 'arr') return `<label>${label}<select id="df-${k}"${dis}><option value="">—</option>${[1, 2, 3, 4, 5, 6, 7].map(n => `<option value="Yaoundé ${n}"${v === 'Yaoundé ' + n ? ' selected' : ''}>Yaoundé ${n}</option>`).join('')}</select></label>`;
   if (type === 'nature') return `<label>${label}<input id="df-${k}" list="df-natures" value="${esc(v)}"${dis}></label>`;
   if (type === 'height') return `<label>${label}<input id="df-${k}" type="number" min="0" max="300" step="0.1" inputmode="decimal" placeholder="vide = 3 m par niveau" value="${esc(v)}"${dis}></label>`;
   if (type === 'date') return `<label>${label}<input id="df-${k}" type="date" value="${isoDay(v) || (d.dossier_id ? '' : isoDay(new Date().toISOString()))}"${dis}></label>`;
@@ -1261,7 +1445,7 @@ async function openDossier(id) {
   let d = isNew ? { decision: 'En attente' } : DOS.list.find(x => x.dossier_id === id);
   if (!d) { renderDossierList(); return; }
   DOS.cur = { ...d };
-  const staff = isStaffUser(), ro = !staff || d.decision === 'Accordé' || !!d.local;
+  const staff = isStaffUser(), ro = !staff || (d.decision === 'Accordé' && !isAdmin()) || !!d.local;
   setHTML('dos-body', `
     <div class="cv-head">
       ${staff ? '<button class="btn-details" type="button" onclick="renderDossierList()">← Registre</button>' : ''}
@@ -1276,6 +1460,7 @@ async function openDossier(id) {
       ${d.decision === 'Accordé' ? `<div><span>Permis de construire</span><b>${esc(d.numero_permis || '')}</b>${staff ? ` · <a href="#" onclick="showPermitFromDossier(${d.permis_id}); return false;">voir le permis</a>` : ''}</div>` : ''}
       ${d.motif_decision ? `<div class="dec-motif"><span>${d.decision === 'Refusé' ? 'Motif du refus' : 'Observation'}</span>${esc(d.motif_decision)}</div>` : ''}
     </div>`}
+    ${d.decision === 'Accordé' && isAdmin() ? `<div class="loc-banner" style="background:#eff6ff;border-color:#93c5fd;color:#1e3a8a">✏️ Ce dossier est <b>accordé</b>, mais vous pouvez encore le <b>corriger</b> (nom, téléphone, bornes, bâtiment…). Chaque correction est recopiée dans le <b>permis</b> ${esc(d.numero_permis || '')} (Supabase) et gardée dans l'historique. Pour changer le N° du permis ou l'arrêté : <a href="#" onclick="showPermitFromDossier(${d.permis_id}); return false;">ouvrir le permis</a> → ✏️ Corriger le permis.</div>` : ''}
     <div class="dos-form">
       ${DOS_FORM.map(([g, fs]) => `<fieldset><legend>${g}</legend>${fs.map(f => fieldHTML(f, d, ro)).join('')}</fieldset>`).join('')}
       <fieldset class="dos-geo"><legend>Localisation</legend>
@@ -1296,7 +1481,7 @@ async function openDossier(id) {
         <div id="df-site" class="dos-site">${d.zone_code ? `<b>Zone enregistrée :</b> ${esc(d.zone_code)} – ${esc(d.zone_vocation || '')}` : ''}</div>
       </fieldset>
       ${staff ? `<label class="dos-wide">Observations internes<input id="df-observations" maxlength="500" value="${esc(d.observations || '')}"${ro ? ' disabled' : ''}></label>` : ''}
-      <datalist id="df-natures">${NATURES.map(n => `<option>${n}</option>`).join('')}</datalist>
+      <datalist id="df-natures">${NATURES.map(n => `<option value="${esc(n)}">${n}</option>`).join('')}</datalist>
     </div>
     ${isNew && staff ? `<h4 class="sat-h">⚖️ Statut du dossier à l'enregistrement</h4>
       <div class="ns-box">
@@ -1338,7 +1523,7 @@ async function openDossier(id) {
         </div>
         <div id="dd-status" class="doc-status"></div>
       </div>` : ''}
-    <h4 class="sat-h">📎 Documents scannés du dossier</h4><div id="doc-box">${isNew ? pendPanelHTML() : docPanelHTML(dossierTarget(d), staff && d.decision !== 'Accordé')}</div>`);
+    <h4 class="sat-h">📎 Documents scannés du dossier</h4><div id="doc-box">${isNew ? pendPanelHTML() : docPanelHTML(dossierTarget(d), staff && (d.decision !== 'Accordé' || isAdmin()))}</div>`);
   if (!isNew && !d.local) loadDocuments(dossierTarget(d));
   else if (d.local) setHTML('doc-box', `<p class="doc-muted">${d.nb_docs || 0} document(s) gardé(s) dans la base locale : ils partiront dans Supabase avec le dossier.</p>`);
   // the plot of a saved file stays drawn on the map
@@ -1393,6 +1578,13 @@ async function saveDossier() {
     setHTML('dos-status', d.local
       ? `<span style="color:#b45309;">💾 Dossier ${esc(d.numero_dossier || '')} enregistré dans la base locale (Supabase injoignable). Il reste sur la carte ; cliquez « ☁️ Confirmer et envoyer dans Supabase » quand la connexion revient.</span>`
       : `<span style="color:#15803d;">✅ Dossier ${esc(d.numero_dossier || '')} enregistré dans Supabase${isNew && !pending.length ? ' — vous pouvez maintenant ajouter les documents scannés' : ''}. Il reste affiché sur la carte ; pour en faire un permis, utilisez « Décision du Maire » → Accorder.</span>`);
+    if (d.permit_update) {
+      const pu = d.permit_update;
+      $('dos-status').innerHTML += pu.error
+        ? `<br><span style="color:#b91c1c;">⚠️ Le dossier est corrigé, mais pas le permis : ${esc(pu.error)}</span>`
+        : `<br><span style="color:#15803d;">✏️ Permis ${esc(d.numero_permis || '')} mis à jour aussi (${pu.changed || 0} changement(s)).</span>${(pu.notes || []).map(n => `<br><small class="doc-muted">${esc(n)}</small>`).join('')}`;
+      if (!pu.error && pu.changed) loadBuildingPermit().catch(() => {});
+    }
     // the documents joined before saving are archived now, each with its own type
     if (pending.length && !d.local && DOCS.current && DOCS.current.dossierId === d.dossier_id) { DOCS.pending = []; await uploadFiles(pending); }
     // the decision chosen in the form is applied now (after the documents, so they follow the permit)
@@ -1513,9 +1705,10 @@ function readBorne(text) {
   if (n.length < 2) return null;
   const [a, b] = n.slice(-2);
   if (isUTM(a, b)) {
-    // projected metres: UTM 32N first (X Y, then Y X), then UTM 33N, converted to 32N for display
+    // projected metres: UTM 32N first (X Y, then Y X), then UTM 33N, then TM 12° E, converted to 32N for display
     for (const [x, y] of [[a, b], [b, a]]) { const [lng, lat] = toWGS(x, y); if (inCameroon(lat, lng)) return { ll: [lng, lat], xy: [x, y], sys: '32N' }; }
     for (const [x, y] of [[a, b], [b, a]]) { const [lng, lat] = toWGS33(x, y); if (inCameroon(lat, lng)) return { ll: [lng, lat], xy: toUTM(lng, lat), sys: '33N' }; }
+    for (const [x, y] of [[a, b], [b, a]]) { const [lng, lat] = toWGS12(x, y); if (inCameroon(lat, lng)) return { ll: [lng, lat], xy: toUTM(lng, lat), sys: 'TM12' }; }
     return null;
   }
   const ll = inCameroon(a, b) ? [b, a] : inCameroon(b, a) ? [a, b] : null;
@@ -2371,7 +2564,7 @@ async function traceDossierPlot(go, view) {
     html = `<span style="color:#b91c1c;">❌ Analyse impossible : ${esc(e.message)}</span><div>📐 Superficie calculée : ${fmtM(area)} m² · ${all.length} bornes</div>${utmTableHTML(rings)}${bldHTML(rings, bRings, null)}`;
   }
   const sys = [...new Set(all.concat(bRings.flat()).map(p => p.sys).filter(x => x && x !== '32N'))];
-  if (sys.length) html = `<div class="site-warn">🔄 Bornes saisies en ${sys.map(x => x === '33N' ? 'UTM 33N' : 'latitude/longitude').join(' et ')} : converties automatiquement en UTM 32N (tableau ci-dessous).</div>` + html;
+  if (sys.length) html = `<div class="site-warn">🔄 Bornes saisies en ${sys.map(x => x === '33N' ? 'UTM 33N' : x === 'TM12' ? 'Transverse Mercator méridien central 12° E (vérifiez sur le plan)' : 'latitude/longitude').join(' et ')} : converties automatiquement en UTM 32N (tableau ci-dessous).</div>` + html;
   box.innerHTML = html;
   setPlotPopup(html);
   return true;
@@ -2395,15 +2588,22 @@ on('dossiers-dialog', 'click', (e) => { if (e.target === $('dossiers-dialog')) c
 const SEARCH_FIELDS = ['decision_maire', 'proprietaire_nom', 'proprietaire', 'proprietaire_cni', 'proprietaire_nui', 'name', 'numero_permis', 'titre_foncier', 'num_tit_foncier_mere', 'title_rec_no', 'arrondissement', 'map_commune', 'map_quartier', 'nui', 'plot_no', 'cu_number'];
 const matches = (r, q) => SEARCH_FIELDS.some(f => r[f] && String(r[f]).toLowerCase().includes(q));
 
+// three searches: 🔎 Permis (permits, parcels and buildings, as before) · 📍 Lieux (streets, quartiers, places,
+// coordinates) · 🧭 GPS (live guidance to a permit OR a place). setTab(false) = permits, setTab(true) = GPS, setTab('place').
 function setTab(tracker) {
-  $('permitSearchBox').style.display = tracker ? 'none' : 'block';
-  $('trackerSearchBox').style.display = tracker ? 'block' : 'none';
-  const paint = (el, active, bg) => { el.style.background = active ? bg : '#e2e8f0'; el.style.color = active ? '#fff' : '#333'; };
-  paint($('togglePermitBtn'), !tracker, '#0f172a');
-  paint($('toggleTrackerBtn'), tracker, '#2563eb');
+  const mode = tracker === 'place' ? 'place' : tracker ? 'gps' : 'permit';
+  $('permitSearchBox').style.display = mode === 'permit' ? 'block' : 'none';
+  $('trackerSearchBox').style.display = mode === 'gps' ? 'block' : 'none';
+  if ($('placeSearchBox')) $('placeSearchBox').style.display = mode === 'place' ? 'block' : 'none';
+  const paint = (el, active, bg) => { if (!el) return; el.style.background = active ? bg : '#e2e8f0'; el.style.color = active ? '#fff' : '#333'; };
+  paint($('togglePermitBtn'), mode === 'permit', '#0f172a');
+  paint($('togglePlaceBtn'), mode === 'place', '#e11d48');
+  paint($('toggleTrackerBtn'), mode === 'gps', '#2563eb');
+  if (mode !== 'place' && typeof gsHide === 'function') gsHide();
 }
 on('togglePermitBtn', 'click', () => setTab(false));
 on('toggleTrackerBtn', 'click', () => setTab(true));
+on('togglePlaceBtn', 'click', () => { setTab('place'); $('place-search-input').focus(); });
 
 on('search-input', 'input', (e) => {
   const q = e.target.value.toLowerCase().trim();
@@ -2566,28 +2766,26 @@ function onGpsError(err) {
 
 function runTracker() {
   const query = $('track-search-input').value.trim().toLowerCase();
-  if (!query) return alert('Please enter a permit or property number to navigate to!');
+  if (!query) return alert('Tapez un N° de permis, un nom, une rue ou un quartier à rejoindre.');
+  const record = globalPermitData.find(r => matches(r, query));
+  // no permit with this text: it is a street, a quartier or a place -> found on the map, then guided
+  if (!record) { gsGuideText($('track-search-input').value.trim()); return; }
+  const g = layersMap[record.__key || String(record.permis_id || record.numero_permis)];
+  if (!g) return alert('Ce permis n\'a pas de géométrie sur la carte : impossible de guider.');
+  if (!geojsonGroup.hasLayer(g)) { geojsonGroup.addLayer(g); applyMode(); }
+  startNav(`${record.numero_permis || ''} ${record.proprietaire_nom ? '— ' + record.proprietaire_nom : ''}`.trim() || 'Destination', g.bnds.getCenter());
+}
+// live GPS guidance to any point (a permit, a place found, a location plan received…)
+function startNav(title, target) {
+  if (!navigator.geolocation) return alert('Le GPS n\'est pas disponible sur cet appareil.');
+  if (!window.isSecureContext) return alert('Le GPS en direct ne marche que sur une page HTTPS : ouvrez le lien https:// du site sur votre téléphone.');
   stopTracking();
   following = true;
-
-  const record = globalPermitData.find(r => matches(r, query));
-  if (!record) return alert('No matching permit or house found!');
-  if (!navigator.geolocation) return alert('Geolocation is not supported by your browser');
-  if (!window.isSecureContext) return alert('Live GPS only works on an HTTPS page. Open the https:// link of this site on your phone.');
-
-  const g = layersMap[record.__key || String(record.permis_id || record.numero_permis)];
-  if (!g) return alert('This record has no geometry to navigate to.');
-  if (!geojsonGroup.hasLayer(g)) { geojsonGroup.addLayer(g); applyMode(); }
-
-  nav = {
-    title: `${record.numero_permis || ''} ${record.proprietaire_nom ? '— ' + record.proprietaire_nom : ''}`.trim() || 'Destination',
-    target: g.bnds.getCenter()
-  };
+  nav = { title, target: L.latLng(target) };
   nbq('#nb-steps').innerHTML = '';
   navChip.style.display = 'flex';
   $('track-stop-btn').style.display = 'inline-block';
   renderLoc(); renderSum(); setBoard(true);
-
   // One continuous GPS watch: the first fix starts the route, later fixes update it
   watchId = navigator.geolocation.watchPosition(onPosition, onGpsError, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
 }
@@ -2721,7 +2919,7 @@ async function loadDistricts() {
 // Records analysed: the authorised permits + the files of the register still in stand-by or refused
 // (an accepted file is counted once, through its permit)
 function analysisRecords() {
-  return globalPermitData.filter(r => r.permis_id).concat(DOS.list.filter(d => d.decision !== 'Accordé').map(d => ({
+  return globalPermitData.filter(r => r.permis_id && !permCancelled(r)).concat(DOS.list.filter(d => d.decision !== 'Accordé').map(d => ({
     _dossier: true, decision: d.decision, date_depot: d.date_depot, input_database_date: d.date_depot, issue_date: null,
     date_decision: d.date_decision, arrondissement: d.arrondissement, quartier: d.quartier })));
 }
@@ -3808,7 +4006,7 @@ function setAdminTab(t) {
 async function apiJSON(path, opts) {
   const res = await fetch(API_BASE + path, opts);
   const j = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(j.error || j.details || 'erreur ' + res.status);
+  if (!res.ok) throw new Error((j.error || 'erreur ' + res.status) + (j.details && j.details !== j.error ? ' — ' + j.details : ''));
   return j;
 }
 async function loadUsers() {
@@ -5944,3 +6142,677 @@ function imgDatePick() {
 }
 imgPanel();
 if (IMG.auto) setTimeout(() => { IMG.open = false; imgLoadS2(true); }, 2500);
+
+// =====================================================================
+// 🏗️ BUILDINGS BY YEAR: every building coloured by the year it appeared (Google Open Buildings, 2016-2023).
+// Click a year: only the buildings of that year stay on the map. "Sans permis": those not on a permit parcel.
+// =====================================================================
+const BT = { year: 'all', nop: false, stats: null, layer: null, req: null, open: false };
+const BT_COL = { 2016: '#94a3b8', 2017: '#fde047', 2018: '#fbbf24', 2019: '#fb923c', 2020: '#f97316', 2021: '#ef4444', 2022: '#dc2626', 2023: '#9d174d', 2024: '#701a75', 2025: '#4c1d95', 2026: '#1e1b4b' };
+const btCol = (a) => BT_COL[a] || '#64748b';
+const btLab = (a) => +a <= 2016 ? 'avant 2017' : String(a);
+(function () {
+  const st = document.createElement('style');
+  st.textContent = `.bt-panel { background: #fff; border-radius: 12px; box-shadow: var(--shadow); padding: 10px 12px 8px; width: 270px; font-size: 13px; display: none; max-height: calc(100vh - 120px); overflow: auto; }
+    .bt-panel.open { display: block; } .bt-head { display: flex; justify-content: space-between; align-items: center; font-weight: 800; margin-bottom: 6px; }
+    .bt-head button { border: 0; background: none; font-size: 16px; cursor: pointer; }
+    .bt-years { display: flex; flex-wrap: wrap; gap: 4px; } .bt-y { border: 1.5px solid #cbd5e1; background: #fff; border-radius: 999px; padding: 3px 8px; font-size: 12px; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
+    .bt-y i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; } .bt-y.on { background: #0f172a; color: #fff; border-color: #0f172a; }
+    .bt-y small { font-weight: 500; opacity: .75; } .bt-chart { margin-top: 8px; } .bt-chart svg { width: 100%; height: auto; }
+    .bt-tab { width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 12px; } .bt-tab td { padding: 2px 4px; border-bottom: 1px solid #f1f5f9; } .bt-tab td:last-child { text-align: right; font-weight: 700; }
+    .bt-src { display: flex; gap: 4px; margin-bottom: 7px; } .bt-src button { flex: 1; border: 1.5px solid #cbd5e1; background: #fff; border-radius: 8px; padding: 4px; font-weight: 700; font-size: 12px; cursor: pointer; } .bt-src button.on { background: #0f172a; color: #fff; border-color: #0f172a; }
+    .bt-zone { width: 100%; margin-top: 6px; padding: 4px; border-radius: 6px; border: 1px solid #cbd5e1; font-size: 12.5px; }
+    .sat-tiles { image-rendering: pixelated; }
+    .bt-note { color: #64748b; font-size: 11px; margin-top: 6px; line-height: 1.35; }
+    @media (max-width: 768px) { .bt-panel { width: 240px; margin-top: 52px !important; } }`;
+  document.head.appendChild(st);
+})();
+BT.ctl = L.control({ position: 'topleft' });
+BT.ctl.onAdd = () => { const d = L.DomUtil.create('div', 'bt-panel'); d.id = 'bt-panel'; L.DomEvent.disableClickPropagation(d); L.DomEvent.disableScrollPropagation(d); return d; };
+BT.ctl.addTo(map);
+async function btToggle(open) {
+  const d = $('bt-panel'); BT.open = open === undefined ? !d.classList.contains('open') : open;
+  d.classList.toggle('open', BT.open);
+  $('fab-bati') && $('fab-bati').classList.toggle('active', BT.open);
+  if (!BT.open) { if (BT.layer) map.removeLayer(BT.layer); if (map.hasLayer(BSAT.group)) map.removeLayer(BSAT.group); return; }
+  if (!BT.stats) { d.innerHTML = '<div class="bt-head">🏗️ Constructions par année</div>⏳ Chargement…';
+    try { BT.stats = await (await fetch(`${API_BASE}/api/bati/annees`)).json(); } catch (e) { BT.stats = { available: false, message: 'Serveur injoignable.' }; } }
+  // nothing imported in Supabase: the satellite mode works alone, nothing to install or store
+  if (!BT.src) BT.src = BT.stats && BT.stats.available ? 'bat' : 'sat';
+  btShow();
+}
+function btShow() {
+  if (BT.src === 'sat') { if (BT.layer) map.removeLayer(BT.layer); satPanel(); satLayers(); if (!BSAT.stats && !BSAT.busy) satStats(); return; }
+  if (map.hasLayer(BSAT.group)) map.removeLayer(BSAT.group);
+  btPanel(); btLoad();
+}
+function btSrc(v) { BT.src = v; btShow(); }
+const btSrcBar = () => BT.stats && BT.stats.available ? `<div class="bt-src"><button class="${BT.src === 'sat' ? 'on' : ''}" onclick="btSrc('sat')">🛰️ Satellite</button><button class="${BT.src === 'bat' ? 'on' : ''}" onclick="btSrc('bat')">🏠 Bâtiments</button></div>` : '';
+function btPanel() {
+  const d = $('bt-panel'), S = BT.stats || {};
+  if (!S.available) { d.innerHTML = `<div class="bt-head">🏗️ Constructions par année<button onclick="btToggle(false)">✕</button></div><div class="bt-note">${esc(S.message || S.error || 'Données indisponibles.')}</div>`; return; }
+  const Y = S.years || [], perm = Object.fromEntries((S.with_permit || []).map(x => [x.annee, x.n]));
+  const news = Y.filter(y => y.annee > 2016), max = Math.max(1, ...news.map(y => y.n));
+  const W = 250, H = 120, bw = news.length ? (W - 20) / news.length : 20;
+  const chart = news.length ? `<svg viewBox="0 0 ${W} ${H + 26}">${news.map((y, i) => { const h = Math.round((H - 14) * y.n / max), x = 10 + i * bw;
+      return `<g style="cursor:pointer" onclick="btSet(${y.annee})"><rect x="${x + 3}" y="${H - h}" width="${bw - 6}" height="${h}" rx="3" fill="${btCol(y.annee)}" ${BT.year == y.annee ? 'stroke="#0f172a" stroke-width="2"' : ''}><title>${y.annee} : ${y.n.toLocaleString('fr-FR')} nouveaux bâtiments</title></rect>
+        <text x="${x + bw / 2}" y="${H - h - 3}" font-size="9" text-anchor="middle" fill="#334155">${y.n >= 1000 ? (y.n / 1000).toFixed(1) + 'k' : y.n}</text>
+        <text x="${x + bw / 2}" y="${H + 12}" font-size="9.5" text-anchor="middle" fill="#475569">${y.annee}</text></g>`; }).join('')}
+      <text x="${W / 2}" y="${H + 24}" font-size="9" text-anchor="middle" fill="#94a3b8">nouveaux bâtiments par année (cliquez une barre)</text></svg>` : '';
+  const sel = BT.year === 'all' ? null : +BT.year;
+  const arr = (S.by_arrondissement || []).filter(r => sel ? r.annee === sel : r.annee > 2016).reduce((o, r) => { o[r.arrondissement] = (o[r.arrondissement] || 0) + r.n; return o; }, {});
+  const arrRows = Object.entries(arr).sort((a, b) => b[1] - a[1]);
+  const tot = sel ? (Y.find(y => y.annee === sel) || {}).n || 0 : news.reduce((t, y) => t + y.n, 0);
+  d.innerHTML = `<div class="bt-head">🏗️ Constructions par année<button title="Fermer" onclick="btToggle(false)">✕</button></div>${btSrcBar()}
+    <div class="bt-years"><button class="bt-y ${BT.year === 'all' ? 'on' : ''}" onclick="btSet('all')">Toutes</button>${Y.map(y => `<button class="bt-y ${BT.year == y.annee ? 'on' : ''}" onclick="btSet(${y.annee})"><i style="background:${btCol(y.annee)}"></i>${btLab(y.annee)}</button>`).join('')}</div>
+    <label style="display:flex;gap:6px;align-items:center;margin-top:7px;font-size:12.5px"><input type="checkbox" ${BT.nop ? 'checked' : ''} onchange="BT.nop=this.checked;btLoad()"> Seulement les bâtiments <b>sans permis</b></label>
+    <div style="margin-top:6px"><b>${tot.toLocaleString('fr-FR')}</b> ${sel ? (sel <= 2016 ? 'bâtiments déjà présents en 2016' : `nouveaux bâtiments en ${sel}`) : 'nouveaux bâtiments de 2017 à ' + (news.length ? news[news.length - 1].annee : '…')}${sel && perm[sel] !== undefined ? ` · <span style="color:#15803d">${perm[sel]} avec permis</span>` : ''}</div>
+    <div class="bt-chart">${chart}</div>
+    ${arrRows.length ? `<table class="bt-tab">${arrRows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${v.toLocaleString('fr-FR')}</td></tr>`).join('')}</table>` : ''}
+    <div class="bt-note" id="bt-msg"></div>
+    <div class="bt-note">Année d'apparition estimée d'après les images satellite (Google Open Buildings, 2016-2023, précision ≈ 4 m) : « avant 2017 » = bâtiments déjà là en 2016. Les très petites constructions peuvent manquer.</div>`;
+}
+function btSet(y) { BT.year = y; btShow(); }
+async function btLoad() {
+  if (!BT.open || !BT.stats || !BT.stats.available) return;
+  const b = map.getBounds(), z = map.getZoom();
+  if (z < 13) { if (BT.layer) BT.layer.clearLayers(); setHTML('bt-msg', '🔍 Zoomez sur un quartier pour voir les bâtiments.'); return; }
+  const q = `minLng=${b.getWest()}&minLat=${b.getSouth()}&maxLng=${b.getEast()}&maxLat=${b.getNorth()}&z=${z}&annee=${BT.year}${BT.nop ? '&sans_permis=1' : ''}`;
+  if (BT.req) BT.req.abort(); BT.req = new AbortController();
+  setHTML('bt-msg', '⏳ Chargement des bâtiments…');
+  try {
+    const j = await (await fetch(`${API_BASE}/api/bati/bbox?${q}`, { signal: BT.req.signal })).json();
+    if (j.error) throw new Error(j.error);
+    if (!BT.layer) BT.layer = L.geoJSON(null, {
+      style: (f) => ({ color: f.properties.p === false && BT.nop ? '#0f172a' : btCol(f.properties.a), weight: 1, fillColor: btCol(f.properties.a), fillOpacity: .75 }),
+      // light table (one point per building): close up, a disc of the building's floor area; further, a dot
+      pointToLayer: (f, ll) => map.getZoom() >= 16 && f.properties.s
+        ? L.circle(ll, { radius: Math.max(2.5, Math.sqrt(f.properties.s / Math.PI)), weight: 1, color: '#0f172a', opacity: .35, fillColor: btCol(f.properties.a), fillOpacity: .85 })
+        : L.circleMarker(ll, { radius: map.getZoom() >= 15 ? 4 : 3, weight: 0, fillColor: btCol(f.properties.a), fillOpacity: .9 }),
+      onEachFeature: (f, l) => { const p = f.properties;
+        l.bindPopup(`<b>🏗️ Bâtiment ${+p.a <= 2016 ? 'déjà présent en 2016' : 'apparu en ' + p.a}</b>${p.h ? `<br>Hauteur ≈ ${p.h} m` : ''}${p.s ? `<br>Surface au sol ≈ ${p.s} m²` : ''}<br>${p.p === true ? '<span style="color:#15803d">✔ Sur une parcelle avec permis</span>' : p.p === false ? '<span style="color:#b91c1c">✖ Aucun permis connu à cet endroit</span>' : ''}`); } });
+    BT.layer.clearLayers(); BT.layer.addData(j); if (!map.hasLayer(BT.layer)) BT.layer.addTo(map);
+    setHTML('bt-msg', `${j.features.length.toLocaleString('fr-FR')} bâtiment(s) dans la vue${j.truncated ? ' (les plus récents ; zoomez pour tout voir)' : ''}.`);
+  } catch (e) { if (e.name !== 'AbortError') setHTML('bt-msg', '❌ ' + esc(e.message)); }
+}
+map.on('moveend', () => { if (BT.open && BT.src === 'bat') btLoad(); });
+(function () {
+  const menu = document.querySelector('.tools-menu');
+  if (!menu || $('fab-bati')) return;
+  const b = document.createElement('button'); b.id = 'fab-bati'; b.type = 'button'; b.innerHTML = '<span>🏗️</span>Constructions par année';
+  b.addEventListener('click', () => { document.querySelector('.fabs').classList.remove('open'); btToggle(); });
+  menu.insertBefore(b, menu.querySelector('[data-print]'));
+})();
+
+// ---------------------------------------------------------------------
+// 🛰️ SATELLITE MODE (nothing to install, nothing stored in Supabase):
+// built-up land of every year 2017-2023, 10 m, from the Esri / Impact Observatory land cover maps
+// (Sentinel-2), read live from Microsoft Planetary Computer, free, no key.
+// Every year is drawn in its colour, the oldest on top: each spot keeps the colour of the FIRST year
+// it was built. One year chosen: that year in colour, the land already built the year before in grey,
+// so only what is new that year stays coloured.
+// ---------------------------------------------------------------------
+const BSAT = { group: L.layerGroup(), sid: {}, years: [2017, 2018, 2019, 2020, 2021, 2022, 2023], stats: null, busy: false, zone: 'view', err: '' };
+const SAT_COL = 'io-lulc-annual-v02';
+const hexRGB = (h) => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+async function satSearch(y) {
+  if (BSAT.sid[y]) return BSAT.sid[y];
+  const c = map.getCenter();
+  const r = await fetch(`${PC}/data/v1/mosaic/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+    collections: [SAT_COL], bbox: [c.lng - 1, c.lat - 1, c.lng + 1, c.lat + 1], datetime: `${y}-01-01T00:00:00Z/${y}-12-31T23:59:59Z` }) });
+  if (!r.ok) throw new Error('service satellite indisponible (' + r.status + ')');
+  return (BSAT.sid[y] = (await r.json()).searchid);
+}
+function satTile(sid, hex, op) {
+  const cm = encodeURIComponent(JSON.stringify({ 7: hexRGB(hex).concat(255) }));   // only class 7 "built area"; all the rest transparent
+  return L.tileLayer(`${PC}/data/v1/mosaic/tiles/${sid}/WebMercatorQuad/{z}/{x}/{y}@1x?collection=${SAT_COL}&assets=data&nodata=0&format=png&colormap=${cm}`,
+    { maxZoom: 22, maxNativeZoom: 15, minZoom: 9, opacity: op, className: 'sat-tiles', attribution: 'Bâti par année : Esri / Impact Observatory 10 m LULC (Sentinel-2) via Microsoft Planetary Computer' });
+}
+async function satLayers() {
+  BSAT.group.clearLayers(); if (!map.hasLayer(BSAT.group)) BSAT.group.addTo(map);
+  try {
+    const sel = BT.year === 'all' ? null : +BT.year;
+    if (sel && sel > 2017) {
+      satTile(await satSearch(sel), btCol(sel), .85).addTo(BSAT.group);
+      satTile(await satSearch(sel - 1), '#9ca3af', 1).addTo(BSAT.group);       // already built the year before: grey, on top
+    } else if (sel === 2017) {
+      satTile(await satSearch(2017), '#9ca3af', .85).addTo(BSAT.group);
+    } else {
+      const ids = await Promise.all(BSAT.years.map(satSearch));
+      for (let i = BSAT.years.length - 1; i >= 0; i--) satTile(ids[i], i === 0 ? '#9ca3af' : btCol(BSAT.years[i]), .85).addTo(BSAT.group);
+    }
+  } catch (e) { BSAT.err = '❌ ' + e.message; satPanel(); }
+}
+// built area of the zone for each year: share of built pixels × area of the zone
+async function satZoneGeom() {
+  if (BSAT.zone === 'view') { const b = map.getBounds(); const w = b.getWest(), s = b.getSouth(), e = b.getEast(), n = b.getNorth();
+    return { type: 'Polygon', coordinates: [[[w, s], [e, s], [e, n], [w, n], [w, s]]] }; }
+  const gj = await loadDistricts(); const f = gj && gj.features.find(x => String(x.properties.__n) === BSAT.zone);
+  if (!f) throw new Error('limite de Yaoundé ' + BSAT.zone + ' introuvable');
+  return f.geometry;
+}
+function satBuilt(st) {
+  const o = st && (st.properties ? st.properties.statistics : st);
+  const s = o && Object.values(o)[0]; if (!s) return null;
+  let counts = [], vals = [];
+  if (Array.isArray(s.histogram) && s.histogram.length === 2) { counts = s.histogram[0]; vals = s.histogram[1]; }
+  let built = 0, tot = 0;
+  vals.forEach((v, i) => { v = Math.round(+v); if (v === 0 || v === 10) return; tot += +counts[i] || 0; if (v === 7) built += +counts[i] || 0; });
+  return { built, tot };
+}
+async function satStats() {
+  BSAT.busy = true; BSAT.err = ''; BSAT.stats = null; satPanel();
+  try {
+    const geom = await satZoneGeom(), km2 = areaKm2(geom), feat = { type: 'Feature', properties: {}, geometry: geom };
+    const out = await Promise.all(BSAT.years.map(async y => {
+      const r = await fetch(`${PC}/stac/v1/search`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+        collections: [SAT_COL], intersects: geom, datetime: `${y}-01-01T00:00:00Z/${y}-12-31T23:59:59Z`, limit: 10 }) });
+      const items = ((await r.json()).features || []);
+      let built = 0, tot = 0;
+      for (const it of items) {
+        const q = await fetch(`${PC}/data/v1/item/statistics?collection=${SAT_COL}&item=${encodeURIComponent(it.id)}&assets=data&categorical=true&nodata=0`,
+          { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(feat) });
+        if (!q.ok) continue;
+        const b = satBuilt(await q.json()); if (b) { built += b.built; tot += b.tot; }
+      }
+      return { y, ha: tot ? built / tot * km2 * 100 : null };
+    }));
+    if (!out.some(x => x.ha !== null)) throw new Error('calcul impossible pour cette zone');
+    BSAT.stats = out; BSAT.km2 = km2;
+  } catch (e) { BSAT.err = '❌ ' + e.message; }
+  BSAT.busy = false; satPanel();
+}
+function satZone(v) { BSAT.zone = v; satStats(); }
+function satPanel() {
+  const d = $('bt-panel'); if (!d || BT.src !== 'sat') return;
+  const sel = BT.year === 'all' ? null : +BT.year, S = BSAT.stats;
+  const nw = S ? S.map((x, i) => ({ y: x.y, ha: x.ha, add: i && x.ha !== null && S[i - 1].ha !== null ? x.ha - S[i - 1].ha : null })) : [];
+  const bars = nw.filter(x => x.y > 2017), max = Math.max(0.1, ...bars.map(x => Math.max(0, x.add || 0)));
+  const W = 250, H = 110, bw = bars.length ? (W - 20) / bars.length : 20;
+  const chart = bars.length ? `<svg viewBox="0 0 ${W} ${H + 26}">${bars.map((x, i) => { const v = Math.max(0, x.add || 0), h = Math.round((H - 14) * v / max), X = 10 + i * bw;
+      return `<g style="cursor:pointer" onclick="btSet(${x.y})"><rect x="${X + 3}" y="${H - h}" width="${bw - 6}" height="${Math.max(h, 1)}" rx="3" fill="${btCol(x.y)}" ${sel === x.y ? 'stroke="#0f172a" stroke-width="2"' : ''}><title>${x.y} : +${v.toFixed(1)} ha de nouveau bâti</title></rect>
+        <text x="${X + bw / 2}" y="${H - h - 3}" font-size="9" text-anchor="middle" fill="#334155">${x.add === null ? '' : (x.add >= 0 ? '+' : '') + x.add.toFixed(0)}</text>
+        <text x="${X + bw / 2}" y="${H + 12}" font-size="9.5" text-anchor="middle" fill="#475569">${x.y}</text></g>`; }).join('')}
+      <text x="${W / 2}" y="${H + 24}" font-size="9" text-anchor="middle" fill="#94a3b8">nouveau bâti par année, en hectares (cliquez une barre)</text></svg>` : '';
+  const last = nw.length ? nw[nw.length - 1] : null, first = nw.length ? nw[0] : null;
+  const pick = sel && nw.find(x => x.y === sel);
+  d.innerHTML = `<div class="bt-head">🏗️ Constructions par année<button title="Fermer" onclick="btToggle(false)">✕</button></div>${btSrcBar()}
+    <div class="bt-years"><button class="bt-y ${BT.year === 'all' ? 'on' : ''}" onclick="btSet('all')">Toutes</button>${BSAT.years.map(y => `<button class="bt-y ${sel === y ? 'on' : ''}" onclick="btSet(${y})"><i style="background:${y === 2017 ? '#9ca3af' : btCol(y)}"></i>${y === 2017 ? 'avant 2018' : y}</button>`).join('')}</div>
+    <select class="bt-zone" onchange="satZone(this.value)"><option value="view"${BSAT.zone === 'view' ? ' selected' : ''}>📐 Analyse : zone visible à l'écran</option>${[1, 2, 3, 4, 5, 6, 7].map(n => `<option value="${n}"${BSAT.zone === String(n) ? ' selected' : ''}>📐 Analyse : Yaoundé ${n}</option>`).join('')}</select>
+    ${BSAT.zone === 'view' ? `<button class="bt-y" style="margin-top:5px" onclick="satStats()">🔄 Recalculer pour la vue actuelle</button>` : ''}
+    ${BSAT.err ? `<div class="bt-note" style="color:#b91c1c">${esc(BSAT.err)}</div>` : ''}
+    ${BSAT.busy ? '<div class="bt-note">⏳ Calcul des surfaces bâties (2017 → 2023)…</div>' : ''}
+    ${S && first && last && first.ha !== null && last.ha !== null ? `<div style="margin-top:6px">Bâti : <b>${first.ha.toFixed(0)} ha</b> en 2017 → <b>${last.ha.toFixed(0)} ha</b> en 2023 (<b>+${(last.ha - first.ha).toFixed(0)} ha</b>, ${first.ha ? '+' + Math.round((last.ha / first.ha - 1) * 100) + ' %' : ''}) sur ${BSAT.km2.toFixed(1)} km²${pick && pick.add !== null ? `<br>${sel} : <b>${pick.add >= 0 ? '+' : ''}${pick.add.toFixed(1)} ha</b> de nouveau bâti` : ''}</div>` : ''}
+    <div class="bt-chart">${chart}</div>
+    <div class="bt-note">${sel && sel > 2017 ? `En couleur : terrain bâti nouveau en ${sel}. En gris : déjà bâti en ${sel - 1}.` : sel === 2017 ? 'En gris : terrain déjà bâti en 2017.' : 'Chaque couleur = année où le terrain est devenu bâti ; gris = déjà bâti en 2017.'}</div>
+    <div class="bt-note">Source : cartes annuelles d'occupation du sol Esri / Impact Observatory (Sentinel-2, pixels de 10 m, 2017-2023), lues en direct : rien à installer ni à stocker. On voit les zones bâties, pas chaque maison ; une petite baisse d'une année à l'autre vient des erreurs de classification.</div>`;
+}
+
+// =====================================================================
+// 🔗 SHARE THIS VIEW · 📍 LOCATION PLAN (WhatsApp, print) · 📏 MEASURE · 📣 CITIZEN REPORTS
+// =====================================================================
+const TL = { mode: null, layer: L.layerGroup().addTo(map), pts: [], kind: 'line', loc: null, sig: { list: [], layer: null, filter: 'nouveau', types: null, at: null, open: false } };
+const SIG_COL = { nouveau: '#dc2626', en_cours: '#f59e0b', traite: '#16a34a', rejete: '#94a3b8' };
+const SIG_LAB = { nouveau: 'Nouveau', en_cours: 'En cours', traite: 'Traité', rejete: 'Rejeté' };
+const SIG_TYPES0 = ['Construction sans permis visible', 'Construction en zone à risque', 'Route ou caniveau dégradé', "Dépôt d'ordures / insalubrité", 'Idée de projet', 'Avis / suggestion', 'Autre'];
+(function () {
+  const st = document.createElement('style');
+  st.textContent = `#tl-panel { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 1200; background: #fff; border-radius: 14px; box-shadow: 0 10px 30px rgba(15,23,42,.25);
+      width: min(420px, calc(100vw - 20px)); max-height: calc(100vh - 140px); overflow: auto; padding: 12px 14px; font-size: 13.5px; display: none; }
+    #tl-panel.open { display: block; } .tl-head { display: flex; justify-content: space-between; align-items: center; font-weight: 800; font-size: 15px; margin-bottom: 8px; }
+    .tl-head button { border: 0; background: none; font-size: 18px; cursor: pointer; }
+    .tl-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .tl-btn { border: 1.5px solid #cbd5e1; background: #fff; border-radius: 9px; padding: 7px 10px; font-weight: 700; font-size: 13px; cursor: pointer; display: inline-flex; gap: 5px; align-items: center; text-decoration: none; color: #0f172a; }
+    .tl-btn.on, .tl-btn.dark { background: #0f172a; color: #fff; border-color: #0f172a; } .tl-btn.wa { background: #16a34a; border-color: #16a34a; color: #fff; }
+    .tl-btn:disabled { opacity: .5; cursor: default; }
+    .tl-in { width: 100%; box-sizing: border-box; border: 1px solid #cbd5e1; border-radius: 8px; padding: 7px 9px; font: inherit; margin-top: 6px; }
+    .tl-note { color: #64748b; font-size: 12px; margin-top: 6px; line-height: 1.4; } .tl-big { font-size: 20px; font-weight: 800; margin-top: 4px; }
+    .tl-lab { font-weight: 700; margin-top: 8px; display: block; } .tl-ok { color: #15803d; font-weight: 700; } .tl-err { color: #b91c1c; font-weight: 700; }
+    .tl-list { margin-top: 8px; max-height: 240px; overflow: auto; } .tl-item { padding: 6px 4px; border-bottom: 1px solid #f1f5f9; cursor: pointer; display: flex; gap: 8px; }
+    .tl-item:hover { background: #f8fafc; } .tl-dot { width: 10px; height: 10px; border-radius: 50%; flex: none; margin-top: 4px; }
+    .tl-pop img { max-width: 230px; border-radius: 8px; margin-top: 6px; display: block; } .tl-pop select, .tl-pop textarea { width: 100%; box-sizing: border-box; margin-top: 4px; font: inherit; }
+    .tl-lbl { background: #0f172a; color: #fff; border: 0; border-radius: 6px; font-weight: 700; padding: 2px 6px; box-shadow: none; }
+    .tl-lbl::before { display: none; }
+    @media (max-width: 640px) { #tl-panel { bottom: 8px; } }`;
+  document.head.appendChild(st);
+  const d = document.createElement('div'); d.id = 'tl-panel'; document.body.appendChild(d);
+  L.DomEvent.disableClickPropagation(d); L.DomEvent.disableScrollPropagation(d);
+})();
+const tlBase = () => location.origin + location.pathname;
+function tlShow(html) { const d = $('tl-panel'); d.innerHTML = html; d.classList.add('open'); }
+function tlClose() {
+  TL.mode = null; TL.pts = []; TL.layer.clearLayers(); map.off('click', tlClick);
+  map.getContainer().style.cursor = ''; $('tl-panel').classList.remove('open');
+}
+function tlStart(mode) {
+  tlClose(); TL.mode = mode; map.on('click', tlClick); map.getContainer().style.cursor = 'crosshair';
+}
+function tlClick(e) {
+  setTimeout(() => map.closePopup(), 0);     // the click must not open the popup of the parcel underneath
+  if (TL.mode === 'measure') { TL.pts.push(e.latlng); measRender(); }
+  else if (TL.mode === 'loc') locSet(e.latlng);
+  else if (TL.mode === 'sig') sigSet(e.latlng);
+}
+async function tlCopy(txt, btn) {
+  try { await navigator.clipboard.writeText(txt); }
+  catch (e) { const t = document.createElement('textarea'); t.value = txt; document.body.appendChild(t); t.select(); try { document.execCommand('copy'); } catch (er) {} t.remove(); }
+  if (btn) { const o = btn.innerHTML; btn.innerHTML = '✅ Copié'; setTimeout(() => { btn.innerHTML = o; }, 1600); }
+}
+const waLink = (msg) => 'https://wa.me/?text=' + encodeURIComponent(msg);
+// « my position »: several readings for up to 8 s, the most precise one is kept (the first one is often rough)
+function tlHere(cb) {
+  if (!navigator.geolocation) { alertNote('GPS indisponible sur cet appareil.'); return; }
+  let best = null, done = false, id = null;
+  const finish = () => { if (done) return; done = true; if (id !== null) navigator.geolocation.clearWatch(id);
+    if (best) cb(L.latLng(best.latitude, best.longitude)); else alertNote('Position introuvable : autorisez la localisation ou cliquez sur la carte.'); };
+  alertNote('⏳ Recherche de votre position…');
+  id = navigator.geolocation.watchPosition(p => {
+    if (!best || p.coords.accuracy < best.accuracy) best = p.coords;
+    if (best.accuracy <= 15) finish();                     // precise enough: no need to wait
+  }, (e) => { if (!best) { done = true; if (id !== null) navigator.geolocation.clearWatch(id); alertNote(e.code === 1 ? 'Localisation refusée : autorisez-la dans le navigateur, ou cliquez sur la carte.' : 'Position introuvable : cliquez sur la carte.'); } },
+  { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+  setTimeout(finish, 8000);
+}
+function alertNote(m) { const n = $('tl-msg'); if (n) n.innerHTML = `<span class="tl-err">${esc(m)}</span>`; }
+const fmtLen = (m) => m >= 1000 ? (m / 1000).toFixed(2).replace('.', ',') + ' km' : Math.round(m) + ' m';
+const fmtArea = (a) => a >= 10000 ? (a / 10000).toFixed(2).replace('.', ',') + ' ha' : Math.round(a).toLocaleString('fr-FR') + ' m²';
+
+// ---------------- 🔗 SHARE THIS VIEW ----------------
+function shareView() {
+  tlClose();
+  const c = map.getCenter(), url = `${tlBase()}?v=${c.lat.toFixed(5)},${c.lng.toFixed(5)},${map.getZoom()}`;
+  tlShow(`<div class="tl-head">🔗 Partager cette vue<button onclick="tlClose()" title="Fermer">✕</button></div>
+    <div class="tl-note" style="margin-top:0">Ce lien rouvre la carte exactement à cet endroit et à ce zoom.</div>
+    <input class="tl-in" readonly value="${esc(url)}" onclick="this.select()">
+    <div class="tl-row"><button class="tl-btn dark" onclick="tlCopy('${url}', this)">📋 Copier le lien</button>
+      <a class="tl-btn wa" target="_blank" rel="noopener" href="${waLink('Voir sur la carte MBANI : ' + url)}">🟢 WhatsApp</a>
+      ${navigator.share ? `<button class="tl-btn" onclick="navigator.share({ title: 'MBANI WebGIS', url: '${url}' }).catch(() => {})">📤 Autre…</button>` : ''}</div>`);
+}
+
+// ---------------- 📏 MEASURE ----------------
+function measStart(kind) { tlStart('measure'); TL.kind = kind || 'line'; measRender(); }
+function measKind(k) { TL.kind = k; measRender(); }
+function measUndo() { TL.pts.pop(); measRender(); }
+function measClear() { TL.pts = []; measRender(); }
+function measRender() {
+  TL.layer.clearLayers();
+  const P = TL.pts, xy = P.map(p => toUTM(p.lng, p.lat));
+  let len = 0; for (let i = 1; i < xy.length; i++) len += Math.hypot(xy[i][0] - xy[i - 1][0], xy[i][1] - xy[i - 1][1]);
+  const area = TL.kind === 'area' && P.length >= 3 ? ringArea(P.map(p => [p.lng, p.lat])) : 0;
+  const per = TL.kind === 'area' && P.length >= 3 ? len + Math.hypot(xy[0][0] - xy[xy.length - 1][0], xy[0][1] - xy[xy.length - 1][1]) : 0;
+  if (P.length >= 2) (TL.kind === 'area' && P.length >= 3 ? L.polygon(P, { color: '#7c3aed', weight: 2.5, fillOpacity: .15 }) : L.polyline(P, { color: '#7c3aed', weight: 3, dashArray: '6 5' })).addTo(TL.layer);
+  P.forEach((p, i) => L.circleMarker(p, { radius: 5, color: '#fff', weight: 2, fillColor: '#7c3aed', fillOpacity: 1 }).addTo(TL.layer));
+  if (P.length >= 2) L.tooltip({ permanent: true, direction: 'right', offset: [8, 0], className: 'tl-lbl' }).setLatLng(P[P.length - 1]).setContent(TL.kind === 'area' && area ? fmtArea(area) : fmtLen(len)).addTo(TL.layer);
+  const res = TL.kind === 'area'
+    ? (P.length >= 3 ? `<div class="tl-big">${fmtArea(area)}</div><div class="tl-note" style="margin-top:0">Périmètre : <b>${fmtLen(per)}</b> · ${(area / 10000).toFixed(4).replace('.', ',')} ha · ${Math.round(area).toLocaleString('fr-FR')} m²</div>` : '<div class="tl-note">Cliquez au moins 3 points autour de la zone.</div>')
+    : (P.length >= 2 ? `<div class="tl-big">${fmtLen(len)}</div><div class="tl-note" style="margin-top:0">${P.length - 1} segment(s) · dernier : ${fmtLen(Math.hypot(xy[xy.length - 1][0] - xy[xy.length - 2][0], xy[xy.length - 1][1] - xy[xy.length - 2][1]))}</div>` : '<div class="tl-note">Cliquez sur la carte : chaque clic ajoute un point.</div>');
+  tlShow(`<div class="tl-head">📏 Mesurer<button onclick="tlClose()" title="Fermer">✕</button></div>
+    <div class="tl-row" style="margin-top:0"><button class="tl-btn ${TL.kind === 'line' ? 'on' : ''}" onclick="measKind('line')">📏 Distance</button><button class="tl-btn ${TL.kind === 'area' ? 'on' : ''}" onclick="measKind('area')">⬛ Surface</button></div>
+    ${res}
+    <div class="tl-row"><button class="tl-btn" onclick="measUndo()" ${P.length ? '' : 'disabled'}>↶ Annuler le dernier point</button><button class="tl-btn" onclick="measClear()" ${P.length ? '' : 'disabled'}>🗑️ Effacer</button></div>
+    <div class="tl-note">Calcul en UTM 32N (mètres), précis à l'échelle d'une parcelle ou d'un quartier.</div>`);
+}
+
+// ---------------- 📍 LOCATION PLAN ----------------
+function locStart() {
+  tlStart('loc'); TL.loc = { note: '', title: '', place: '' };
+  tlShow(`<div class="tl-head">📍 Plan de localisation<button onclick="tlClose()" title="Fermer">✕</button></div>
+    <div>👆 <b>Cliquez sur la carte</b> à l'endroit à indiquer (parcelle, chantier, maison…), ou :</div>
+    <div class="tl-row"><button class="tl-btn" onclick="tlHere(locSet)">🎯 Ma position actuelle</button></div>
+    <div id="tl-msg" class="tl-note"></div>`);
+}
+async function locSet(ll) {
+  const L0 = TL.loc || (TL.loc = { note: '', title: '', place: '' });
+  L0.ll = ll; TL.layer.clearLayers();
+  const mk = L.marker(ll, { draggable: true, title: 'Déplacez le repère si besoin' }).addTo(TL.layer);
+  mk.on('dragend', () => locSet(mk.getLatLng()));
+  if (!map.getBounds().contains(ll)) map.setView(ll, Math.max(map.getZoom(), 17));
+  locPanel();
+  try {
+    const j = await (await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=17&lat=${ll.lat}&lon=${ll.lng}`)).json();
+    L0.place = (j.display_name || '').split(',').slice(0, 3).join(',').trim();
+  } catch (e) { L0.place = ''; }
+  if (TL.mode === 'loc') locPanel();
+}
+function locLink() {
+  const o = TL.loc, p = o.ll;
+  let u = `${tlBase()}?loc=${p.lat.toFixed(6)},${p.lng.toFixed(6)}`;
+  if (o.title) u += '&n=' + encodeURIComponent(o.title.slice(0, 80));
+  if (o.note) u += '&t=' + encodeURIComponent(o.note.slice(0, 200));
+  return u;
+}
+const gmapsDir = (p) => `https://www.google.com/maps/dir/?api=1&destination=${p.lat.toFixed(6)},${p.lng.toFixed(6)}`;
+function locMsg() {
+  const o = TL.loc, p = o.ll;
+  return `📍 ${o.title || 'Plan de localisation'}\n${o.note ? o.note + '\n' : ''}${o.place ? 'Secteur : ' + o.place + '\n' : ''}🗺️ Ouvrir le plan : ${locLink()}\n🧭 Itinéraire : ${gmapsDir(p)}\nGPS : ${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}`;
+}
+function locInput() { const o = TL.loc; o.title = ($('loc-title') || {}).value || ''; o.note = ($('loc-note') || {}).value || ''; const a = $('loc-wa'); if (a) a.href = waLink(locMsg()); }
+function locPanel() {
+  const o = TL.loc, p = o.ll, u = toUTM(p.lng, p.lat);
+  tlShow(`<div class="tl-head">📍 Plan de localisation<button onclick="tlClose()" title="Fermer">✕</button></div>
+    <div class="tl-note" style="margin-top:0">${o.place ? '📌 ' + esc(o.place) + '<br>' : ''}GPS : <b>${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}</b> · UTM 32N : ${Math.round(u[0])} E, ${Math.round(u[1])} N<br>Vous pouvez faire glisser le repère rouge ou recliquer sur la carte.</div>
+    <label class="tl-lab">Titre</label><input id="loc-title" class="tl-in" maxlength="80" placeholder="Ex. : Chantier de M. X, parcelle de Nkomo" value="${esc(o.title)}" oninput="locInput()">
+    <label class="tl-lab">Indications pour trouver le lieu</label><textarea id="loc-note" class="tl-in" rows="2" maxlength="200" placeholder="Ex. : portail bleu, derrière l'école publique, après la boutique" oninput="locInput()">${esc(o.note)}</textarea>
+    <div class="tl-row"><a id="loc-wa" class="tl-btn wa" target="_blank" rel="noopener" href="${waLink(locMsg())}">🟢 Envoyer par WhatsApp</a>
+      <button class="tl-btn dark" onclick="locInput();tlCopy(locLink(), this)">📋 Copier le lien</button>
+      <button class="tl-btn" onclick="locInput();locPrint()">🖨️ Imprimer / PDF</button>
+      <a class="tl-btn" target="_blank" rel="noopener" href="${gmapsDir(p)}">🧭 Itinéraire</a></div>
+    <div class="tl-note">La personne qui reçoit le lien voit ce repère sur la carte MBANI, sans compte, avec un bouton pour s'y rendre depuis sa position.</div>`);
+}
+function locPrint() {
+  const o = TL.loc, p = o.ll, u = toUTM(p.lng, p.lat), w = window.open('', '_blank');
+  if (!w) { alertNote('Autorisez les fenêtres pop-up pour imprimer.'); return; }
+  const today = new Date().toLocaleDateString('fr-FR');
+  w.document.write(`<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>Plan de localisation</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"><script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"><\/script>
+<style>body{font-family:Arial,sans-serif;margin:18px;color:#0f172a} h1{font-size:20px;margin:0 0 2px} .sub{color:#475569;font-size:12px}
+#m{width:100%;height:560px;border:1.5px solid #0f172a;margin-top:10px} table{border-collapse:collapse;margin-top:10px;font-size:13px;width:100%} td{padding:4px 6px;border:1px solid #cbd5e1;vertical-align:top} td:first-child{font-weight:bold;width:150px;background:#f8fafc}
+.ft{margin-top:10px;font-size:11px;color:#64748b} @page{size:A4 portrait;margin:12mm} @media print{body{margin:0}}</style></head><body>
+<h1>PLAN DE LOCALISATION${o.title ? ' — ' + esc(o.title) : ''}</h1><div class="sub">MBANI WebGIS · Ville de Yaoundé · édité le ${today}</div>
+<div id="m"></div>
+<table><tr><td>Indications</td><td>${esc(o.note) || '—'}</td></tr><tr><td>Secteur</td><td>${esc(o.place) || '—'}</td></tr>
+<tr><td>Coordonnées GPS</td><td>${p.lat.toFixed(6)}, ${p.lng.toFixed(6)} (WGS 84)</td></tr><tr><td>UTM zone 32N</td><td>X = ${u[0].toFixed(1)} m · Y = ${u[1].toFixed(1)} m</td></tr>
+<tr><td>Lien de la carte</td><td style="word-break:break-all">${esc(locLink())}</td></tr></table>
+<div class="ft">Fond de carte © contributeurs OpenStreetMap. Le repère rouge indique le lieu ; la flèche en haut à droite indique le nord.</div>
+<script>
+var m=L.map('m',{zoomControl:false,attributionControl:true}).setView([${p.lat},${p.lng}],17);
+var t=L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap'}).addTo(m);
+L.circleMarker([${p.lat},${p.lng}],{radius:14,color:'#fff',weight:3,fillColor:'#dc2626',fillOpacity:1}).addTo(m);
+L.circle([${p.lat},${p.lng}],{radius:60,color:'#dc2626',weight:2,fill:false,dashArray:'5 5'}).addTo(m);
+L.control.scale({imperial:false,position:'bottomleft'}).addTo(m);
+var n=L.control({position:'topright'});n.onAdd=function(){var d=L.DomUtil.create('div');d.innerHTML='<div style="background:#fff;border:1px solid #0f172a;border-radius:6px;padding:3px 7px;font:bold 14px Arial;text-align:center">▲<br>N</div>';return d;};n.addTo(m);
+var done=false;function go(){if(done)return;done=true;setTimeout(function(){window.print();},400);}
+t.on('load',go);setTimeout(go,4000);
+<\/script></body></html>`);
+  w.document.close();
+}
+// a location plan received by link: red marker, the note, and "go there"
+function locReceived(lat, lng, title, note) {
+  const p = L.latLng(lat, lng), mk = L.marker(p).addTo(map);
+  mk.bindPopup(`<div style="min-width:200px"><b>📍 ${esc(title || 'Lieu indiqué')}</b>${note ? `<div style="margin-top:4px">${esc(note)}</div>` : ''}
+    <div class="tl-note">GPS : ${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}</div>
+    <div class="tl-row"><button class="tl-btn wa" onclick="map.closePopup();startNav(${JSON.stringify(String(title || 'Lieu indiqué')).replace(/"/g, '&quot;')}, [${p.lat}, ${p.lng}])">🧭 M'y rendre (GPS)</button>
+    <button class="tl-btn" onclick="map.setView([${p.lat},${p.lng}], 18)">🔍 Zoomer</button></div></div>`, { maxWidth: 280 });
+  map.setView(p, 17); setTimeout(() => mk.openPopup(), 400);
+}
+
+// ---------------- 📣 CITIZEN REPORTS ----------------
+async function sigTypes() {
+  if (TL.sig.types) return TL.sig.types;
+  try { const j = await (await fetch(`${API_BASE}/api/signalements/types`)).json(); TL.sig.types = j.types && j.types.length ? j.types : SIG_TYPES0; }
+  catch (e) { TL.sig.types = SIG_TYPES0; }
+  return TL.sig.types;
+}
+function sigStart(type) {
+  tlStart('sig'); TL.sig.at = null; TL.sig.form = { type: type || '', description: '', contact: '', photo: null };
+  sigTypes();
+  tlShow(`<div class="tl-head">📣 Signaler un problème · donner un avis<button onclick="tlClose()" title="Fermer">✕</button></div>
+    <div>👆 <b>Cliquez sur la carte</b> à l'endroit concerné, ou :</div>
+    <div class="tl-row"><button class="tl-btn" onclick="tlHere(sigSet)">🎯 Je suis sur place (ma position)</button></div>
+    <div id="tl-msg" class="tl-note">Exemples : construction sans panneau de permis, chantier en zone inondable, route ou caniveau dégradé, idée de projet pour le quartier.</div>`);
+}
+async function sigSet(ll) {
+  TL.sig.at = ll; TL.layer.clearLayers();
+  const mk = L.marker(ll, { draggable: true }).addTo(TL.layer); mk.on('dragend', () => { TL.sig.at = mk.getLatLng(); });
+  if (!map.getBounds().contains(ll)) map.setView(ll, Math.max(map.getZoom(), 17));
+  const types = await sigTypes(), f = TL.sig.form;
+  tlShow(`<div class="tl-head">📣 Signalement<button onclick="tlClose()" title="Fermer">✕</button></div>
+    <div class="tl-note" style="margin-top:0">📍 ${ll.lat.toFixed(6)}, ${ll.lng.toFixed(6)} · <span>faites glisser le repère pour corriger</span></div>
+    <label class="tl-lab">Type</label><select id="sig-type" class="tl-in"><option value="">— choisir —</option>${types.map(t => `<option value="${esc(t)}"${t === f.type ? ' selected' : ''}>${esc(t)}</option>`).join('')}</select>
+    <label class="tl-lab">Description</label><textarea id="sig-desc" class="tl-in" rows="3" maxlength="1500" placeholder="Décrivez ce que vous voyez (depuis quand, quoi exactement…)">${esc(f.description)}</textarea>
+    <label class="tl-lab">Photo <small style="font-weight:400">facultatif</small></label><input id="sig-photo" class="tl-in" type="file" accept="image/*" capture="environment" onchange="sigPhoto(this)">
+    <div id="sig-prev"></div>
+    <label class="tl-lab">Téléphone ou e-mail <small style="font-weight:400">facultatif, vu seulement par les agents de la mairie</small></label><input id="sig-contact" class="tl-in" maxlength="80" value="${esc(f.contact)}">
+    <div class="tl-row"><button id="sig-send" class="tl-btn dark" onclick="sigSend()">📨 Envoyer le signalement</button></div>
+    <div id="tl-msg" class="tl-note">Votre signalement est transmis aux services de la mairie. Il n'est pas publié sur la carte publique.</div>`);
+}
+function sigPhoto(inp) {
+  const file = inp.files && inp.files[0]; TL.sig.form.photo = null; setHTML('sig-prev', '');
+  if (!file) return;
+  const img = new Image(), url = URL.createObjectURL(file);
+  img.onload = () => {
+    let side = 1280, q = .72, data = '';
+    for (let k = 0; k < 5; k++) {
+      const s = Math.min(1, side / Math.max(img.width, img.height)), c = document.createElement('canvas');
+      c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      data = c.toDataURL('image/jpeg', q);
+      if (data.length < 650000) break;
+      side *= .8; q -= .08;
+    }
+    URL.revokeObjectURL(url);
+    TL.sig.form.photo = data;
+    setHTML('sig-prev', `<img src="${data}" style="max-width:100%;max-height:150px;border-radius:8px;margin-top:6px">`);
+  };
+  img.onerror = () => { URL.revokeObjectURL(url); alertNote('Image illisible.'); };
+  img.src = url;
+}
+async function sigSend() {
+  const f = TL.sig.form, ll = TL.sig.at;
+  f.type = $('sig-type').value; f.description = $('sig-desc').value.trim(); f.contact = $('sig-contact').value.trim();
+  if (!f.type) return alertNote('Choisissez le type de signalement.');
+  if (f.description.length < 5) return alertNote('Décrivez le problème en quelques mots.');
+  const b = $('sig-send'); b.disabled = true; b.textContent = '⏳ Envoi…';
+  try {
+    const r = await fetch(`${API_BASE}/api/signalements`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: f.type, description: f.description, contact: f.contact || null, photo: f.photo, lng: ll.lng, lat: ll.lat }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || ('erreur ' + r.status));
+    TL.layer.clearLayers(); map.off('click', tlClick); map.getContainer().style.cursor = ''; TL.mode = null;
+    tlShow(`<div class="tl-head">📣 Merci !<button onclick="tlClose()" title="Fermer">✕</button></div>
+      <div class="tl-ok">✅ Signalement n° ${j.id} envoyé.</div><div class="tl-note">Les services de la mairie vont l'examiner. Gardez ce numéro si vous les contactez.</div>
+      <div class="tl-row"><button class="tl-btn" onclick="sigStart()">➕ Faire un autre signalement</button></div>`);
+    if (TL.sig.open) sigLoad();
+  } catch (e) { b.disabled = false; b.textContent = '📨 Envoyer le signalement'; alertNote('❌ ' + e.message); }
+}
+// staff: the reports received, on the map and in a list
+async function sigToggle(open) {
+  TL.sig.open = open === undefined ? !TL.sig.open : open;
+  if (!TL.sig.open) { if (TL.sig.layer) map.removeLayer(TL.sig.layer); tlClose(); return; }
+  tlClose(); await sigLoad();
+}
+async function sigLoad() {
+  try {
+    const r = await fetch(`${API_BASE}/api/signalements`); const j = await r.json();
+    if (!r.ok) throw new Error(j.error || ('erreur ' + r.status));
+    TL.sig.list = j;
+  } catch (e) { tlShow(`<div class="tl-head">📥 Signalements reçus<button onclick="sigToggle(false)">✕</button></div><div class="tl-err">❌ ${esc(e.message)}</div>`); return; }
+  if (!TL.sig.layer) TL.sig.layer = L.layerGroup();
+  sigDraw(); if (!map.hasLayer(TL.sig.layer)) TL.sig.layer.addTo(map);
+  sigList(); sigBadge();
+}
+function sigBadge() { const b = $('fab-sigs'); if (b) { const n = TL.sig.list.filter(x => x.statut === 'nouveau').length; b.innerHTML = `<span>📥</span>Signalements reçus${n ? ` <b style="background:#dc2626;color:#fff;border-radius:999px;padding:0 7px;font-size:12px">${n}</b>` : ''}`; } }
+function sigDraw() {
+  TL.sig.layer.clearLayers();
+  TL.sig.list.filter(x => TL.sig.filter === 'all' || x.statut === TL.sig.filter).forEach(x => {
+    const m = L.circleMarker([x.lat, x.lng], { radius: 8, color: '#fff', weight: 2, fillColor: SIG_COL[x.statut] || '#64748b', fillOpacity: .95 });
+    m.bindPopup(() => sigPop(x), { maxWidth: 300 }); m.addTo(TL.sig.layer); x._m = m;
+  });
+}
+function sigPop(x) {
+  return `<div class="tl-pop"><b>📣 ${esc(x.type)}</b> <small>n° ${x.id}</small><div class="tl-note" style="margin-top:2px">${new Date(x.date_signal).toLocaleString('fr-FR')}</div>
+    <div style="margin-top:5px;white-space:pre-wrap">${esc(x.description)}</div>
+    ${x.contact ? `<div style="margin-top:5px">☎️ ${esc(x.contact)}</div>` : ''}
+    ${x.a_photo ? `<div id="sigph-${x.id}"><button class="tl-btn" style="margin-top:6px" onclick="sigPhotoShow(${x.id})">🖼️ Voir la photo</button></div>` : ''}
+    <label class="tl-lab">Statut</label><select id="sigst-${x.id}">${Object.keys(SIG_LAB).map(k => `<option value="${k}"${x.statut === k ? ' selected' : ''}>${SIG_LAB[k]}</option>`).join('')}</select>
+    <label class="tl-lab">Note de l'agent</label><textarea id="signo-${x.id}" rows="2">${esc(x.note_agent || '')}</textarea>
+    ${x.agent ? `<div class="tl-note">Dernière mise à jour : ${esc(x.agent)}${x.date_maj ? ', ' + new Date(x.date_maj).toLocaleDateString('fr-FR') : ''}</div>` : ''}
+    <div class="tl-row"><button class="tl-btn dark" onclick="sigSave(${x.id})">💾 Enregistrer</button>
+      <button class="tl-btn" onclick="map.closePopup();startNav('Signalement n° ${x.id}', [${x.lat}, ${x.lng}])">🧭 Y aller (GPS)</button>
+      ${isAdmin() ? `<button class="tl-btn" onclick="sigDel(${x.id})">🗑️</button>` : ''}</div></div>`;
+}
+async function sigPhotoShow(id) {
+  setHTML('sigph-' + id, '⏳');
+  try { const j = await (await fetch(`${API_BASE}/api/signalements/${id}/photo`)).json(); setHTML('sigph-' + id, j.photo ? `<a href="${j.photo}" target="_blank"><img src="${j.photo}"></a>` : 'Pas de photo'); }
+  catch (e) { setHTML('sigph-' + id, '❌'); }
+}
+async function sigSave(id) {
+  try {
+    const r = await fetch(`${API_BASE}/api/signalements/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ statut: $('sigst-' + id).value, note_agent: $('signo-' + id).value }) });
+    const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status);
+    const x = TL.sig.list.find(s => s.id === id); Object.assign(x, j);
+    map.closePopup(); sigDraw(); sigList(); sigBadge();
+  } catch (e) { alert('Enregistrement impossible : ' + e.message); }
+}
+async function sigDel(id) {
+  if (!confirm(`Supprimer définitivement le signalement n° ${id} ?`)) return;
+  try { const r = await fetch(`${API_BASE}/api/signalements/${id}`, { method: 'DELETE' }); if (!r.ok) throw new Error((await r.json()).error);
+    TL.sig.list = TL.sig.list.filter(s => s.id !== id); map.closePopup(); sigDraw(); sigList(); sigBadge(); }
+  catch (e) { alert('Suppression impossible : ' + e.message); }
+}
+function sigFilter(f) { TL.sig.filter = f; sigDraw(); sigList(); }
+function sigGo(id) { const x = TL.sig.list.find(s => s.id === id); if (!x) return; map.setView([x.lat, x.lng], 18); setTimeout(() => x._m && x._m.openPopup(), 350); }
+function sigList() {
+  const L2 = TL.sig.list, cnt = (k) => L2.filter(x => k === 'all' || x.statut === k).length;
+  const rows = L2.filter(x => TL.sig.filter === 'all' || x.statut === TL.sig.filter).slice(0, 300);
+  tlShow(`<div class="tl-head">📥 Signalements reçus<button onclick="sigToggle(false)" title="Fermer">✕</button></div>
+    <div class="tl-row" style="margin-top:0">${['nouveau', 'en_cours', 'traite', 'rejete', 'all'].map(k => `<button class="tl-btn ${TL.sig.filter === k ? 'on' : ''}" onclick="sigFilter('${k}')">${k === 'all' ? 'Tous' : `<i class="tl-dot" style="background:${SIG_COL[k]};margin:0"></i>${SIG_LAB[k]}`} (${cnt(k)})</button>`).join('')}</div>
+    <div class="tl-list">${rows.length ? rows.map(x => `<div class="tl-item" onclick="sigGo(${x.id})"><i class="tl-dot" style="background:${SIG_COL[x.statut]}"></i><div><b>${esc(x.type)}</b> <small>n° ${x.id} · ${new Date(x.date_signal).toLocaleDateString('fr-FR')}${x.a_photo ? ' · 🖼️' : ''}</small><div class="tl-note" style="margin-top:1px">${esc(String(x.description).slice(0, 90))}</div></div></div>`).join('') : '<div class="tl-note">Aucun signalement dans cette catégorie.</div>'}</div>
+    <div class="tl-row"><button class="tl-btn" onclick="sigLoad()">🔄 Actualiser</button></div>`);
+}
+
+// ---------------- menu buttons ----------------
+(function () {
+  const menu = document.querySelector('.tools-menu'); if (!menu) return;
+  const add = (id, html, fn, cls) => { if ($(id)) return; const b = document.createElement('button'); b.id = id; b.type = 'button'; b.innerHTML = html; if (cls) b.className = cls;
+    b.addEventListener('click', () => { document.querySelector('.fabs').classList.remove('open'); fn(); }); menu.insertBefore(b, menu.querySelector('[data-print]')); };
+  add('fab-share', '<span>🔗</span>Partager cette vue', shareView);
+  add('fab-loc', '<span>📍</span>Plan de localisation (WhatsApp)', locStart);
+  add('fab-meas', '<span>📏</span>Mesurer distance / surface', () => measStart('line'));
+  add('fab-sig', '<span>📣</span>Signaler un problème / avis', () => sigStart());
+  add('fab-sigs', '<span>📥</span>Signalements reçus', () => sigToggle(true), 'staff-only');
+  if (isStaffUser()) setTimeout(() => { fetch(`${API_BASE}/api/signalements`).then(r => r.ok ? r.json() : []).then(j => { TL.sig.list = Array.isArray(j) ? j : []; sigBadge(); }).catch(() => {}); }, 4000);
+})();
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && TL.mode) tlClose(); });
+
+// ---------------- links received: ?v=lat,lng,zoom (shared view) · ?loc=lat,lng&n=title&t=note (location plan) ----------------
+(function () {
+  const q = new URLSearchParams(location.search), v = q.get('v'), loc = q.get('loc');
+  if (!v && !loc) return;
+  try { applicantChosen = true; setOpenMode('public'); } catch (e) {}
+  showWelcome(false);
+  let moved = false; map.once('dragstart', () => { moved = true; });
+  const apply = () => {
+    if (moved) return;
+    if (v) { const [a, b, z] = v.split(',').map(Number); if (Number.isFinite(a) && Number.isFinite(b)) map.setView([a, b], Number.isFinite(z) ? Math.min(22, Math.max(3, z)) : 17); }
+    if (loc) { const [a, b] = loc.split(',').map(Number); if (Number.isFinite(a) && Number.isFinite(b)) map.setView([a, b], 17); }
+  };
+  if (loc) { const [a, b] = loc.split(',').map(Number); if (Number.isFinite(a) && Number.isFinite(b)) locReceived(a, b, q.get('n') || '', q.get('t') || ''); }
+  else apply();
+  setTimeout(apply, 2500); setTimeout(apply, 6000);     // the map may refit to the permits once they are loaded
+})();
+
+
+// =====================================================================
+// 📍 SEARCH « LIEUX » (its own tab, next to 🔎 Permis and 🧭 GPS): streets, quartiers, schools, markets…
+// (OpenStreetMap / Nominatim) and coordinates (UTM 32N/33N/TM 12° E or latitude, longitude).
+// A place found gets a marker with « 🧭 Guider (GPS) », « plan de localisation » and « signaler ».
+// =====================================================================
+// var (not const): setTab() runs at start-up, before this line, and calls gsHide()
+var GS = { t: null, cache: new Map(), mk: null, area: null, last: '', sel: -1 };
+(function () {
+  const st = document.createElement('style');
+  st.textContent = `#placeSearchBox { position: relative; }
+    #gs-drop { position: absolute; left: 0; right: 0; top: 46px; z-index: 1300; background: #fff; border-radius: 12px; box-shadow: 0 12px 30px rgba(15,23,42,.22);
+      max-height: min(60vh, 460px); overflow: auto; display: none; font-size: 13.5px; }
+    #gs-drop.open { display: block; } .gs-h { padding: 7px 12px 3px; font-size: 11px; font-weight: 800; color: #64748b; text-transform: uppercase; letter-spacing: .04em; }
+    .gs-i { padding: 7px 12px; cursor: pointer; display: flex; gap: 9px; align-items: flex-start; } .gs-i:hover, .gs-i.sel { background: #f1f5f9; }
+    .gs-i b { font-weight: 700; } .gs-i small { color: #64748b; display: block; line-height: 1.3; } .gs-ic { width: 20px; text-align: center; flex: none; }
+    .gs-none { padding: 8px 12px; color: #64748b; }`;
+  document.head.appendChild(st);
+  const box = $('placeSearchBox'), inp = $('place-search-input'); if (!box || !inp) return;
+  const d = document.createElement('div'); d.id = 'gs-drop'; box.appendChild(d);
+  on('place-go-btn', 'click', () => { const it = GS.items && GS.items[0]; if (it && GS.lastShown === inp.value.trim()) gsPick(it, true); else gsGuideText(inp.value.trim()); });
+  inp.addEventListener('input', () => gsQueue(inp.value));
+  inp.addEventListener('focus', () => { if (inp.value.trim().length >= 2) gsQueue(inp.value, 0); });
+  inp.addEventListener('keydown', (e) => {
+    const items = [...d.querySelectorAll('.gs-i')];
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { if (!items.length) return; e.preventDefault(); GS.sel = (GS.sel + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length; items.forEach((x, i) => x.classList.toggle('sel', i === GS.sel)); items[GS.sel].scrollIntoView({ block: 'nearest' }); }
+    else if (e.key === 'Enter') { e.preventDefault(); if (GS.sel >= 0 && items[GS.sel]) items[GS.sel].click(); else if (items[0]) items[0].click(); else gsQueue(inp.value, 0); }
+    else if (e.key === 'Escape') gsHide();
+  });
+  document.addEventListener('click', (e) => { if (!box.contains(e.target)) gsHide(); });
+})();
+function gsHide() { const d = $('gs-drop'); if (d) d.classList.remove('open'); if (GS) GS.sel = -1; }
+function gsQueue(v, wait = 550) { clearTimeout(GS.t); const q = String(v || '').trim(); if (q.length < 2) { gsHide(); return; } gsRender(q, null); GS.t = setTimeout(() => gsPlaces(q), wait); }
+// places: Nominatim inside Yaoundé first, then the rest of Cameroon (1 request per pause in the typing: the free service asks for it)
+async function gsPlaces(q) {
+  if (q.length < 3) { gsRender(q, []); return; }
+  if (GS.cache.has(q)) { gsRender(q, GS.cache.get(q)); return; }
+  GS.last = q; gsRender(q, 'busy');
+  const base = 'https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&polygon_geojson=1&polygon_threshold=0.0003&accept-language=fr&countrycodes=cm&limit=8&q=';
+  try {
+    let j = await (await fetch(base + encodeURIComponent(q) + '&viewbox=11.33,4.06,11.66,3.70&bounded=1')).json();
+    if (!j.length) j = await (await fetch(base + encodeURIComponent(q))).json();
+    GS.cache.set(q, j);
+    if (GS.last === q) gsRender(q, j);
+  } catch (e) { if (GS.last === q) gsRender(q, 'err'); }
+}
+const GS_ICON = { highway: '🛣️', place: '🏘️', boundary: '🗺️', amenity: '📍', shop: '🛒', building: '🏢', leisure: '🌳', tourism: '🏛️', office: '🏢', railway: '🚉', aeroway: '✈️', natural: '⛰️', waterway: '💧', landuse: '🟩' };
+function gsPlaceLabel(p) {
+  const a = p.address || {}, name = p.name || String(p.display_name || '').split(',')[0];
+  const where = [a.suburb || a.neighbourhood || a.quarter, a.city_district, a.city || a.town || a.village].filter(Boolean).filter((v, i, arr) => arr.indexOf(v) === i && v !== name).join(', ');
+  return { name, where, kind: p.type ? String(p.type).replace(/_/g, ' ') : '' };
+}
+function gsRender(q, places) {
+  const d = $('gs-drop'); if (!d) return;
+  const ql = q.toLowerCase(), out = [];
+  GS.items = [];
+  // coordinates typed
+  let c = null; try { c = readBorne(q); } catch (e) {}
+  if (c) { GS.items.push({ k: 'xy', c }); out.push(`<div class="gs-h">Coordonnées</div><div class="gs-i" data-i="${GS.items.length - 1}"><span class="gs-ic">🎯</span><div><b>Aller au point</b><small>${c.ll[1].toFixed(6)}, ${c.ll[0].toFixed(6)} · UTM 32N ${Math.round(c.xy[0])} E, ${Math.round(c.xy[1])} N${c.sys !== '32N' ? ' (lu en ' + c.sys + ')' : ''}</small></div></div>`); }
+  // places
+  out.push('<div class="gs-h">Lieux · rues · quartiers</div>');
+  if (places === null || places === 'busy') out.push(`<div class="gs-none">${q.length < 3 ? 'Tapez au moins 3 lettres…' : '⏳ Recherche des lieux…'}</div>`);
+  else if (places === 'err') out.push('<div class="gs-none">Recherche des lieux indisponible (connexion Internet ?).</div>');
+  else if (!places.length) out.push('<div class="gs-none">Aucun lieu trouvé. Essayez un autre nom ou ajoutez le quartier.</div>');
+  else places.forEach(p => { const L1 = gsPlaceLabel(p); GS.items.push({ k: 'place', p }); out.push(`<div class="gs-i" data-i="${GS.items.length - 1}"><span class="gs-ic">${GS_ICON[p.category || p.class] || '📍'}</span><div><b>${esc(L1.name)}</b><small>${esc([L1.kind, L1.where].filter(Boolean).join(' · '))}</small></div></div>`); });
+  d.innerHTML = out.join('');
+  d.querySelectorAll('.gs-i').forEach(el => el.addEventListener('click', () => gsPick(GS.items[+el.dataset.i])));
+  d.classList.add('open'); GS.sel = -1; GS.lastShown = q;
+}
+function gsClearMark() { if (GS.mk) { map.removeLayer(GS.mk); GS.mk = null; } if (GS.area) { map.removeLayer(GS.area); GS.area = null; } }
+function gsPick(it, guide) {
+  if (!it) return;
+  gsHide(); const inp = $('place-search-input'); if (inp) inp.blur();
+  gsClearMark();
+  let ll, title, sub = '';
+  if (it.k === 'xy') { ll = L.latLng(it.c.ll[1], it.c.ll[0]); title = 'Point recherché'; sub = `UTM 32N : ${Math.round(it.c.xy[0])} E, ${Math.round(it.c.xy[1])} N`; map.setView(ll, 18); }
+  else {
+    const p = it.p, L1 = gsPlaceLabel(p); ll = L.latLng(+p.lat, +p.lon); title = L1.name; sub = [L1.kind, L1.where].filter(Boolean).join(' · ');
+    const gj = p.geojson;
+    if (gj && /Polygon|LineString/.test(gj.type)) {
+      GS.area = L.geoJSON(gj, { style: { color: '#e11d48', weight: /Line/.test(gj.type) ? 6 : 3, opacity: .85, fillColor: '#e11d48', fillOpacity: .06, dashArray: /Line/.test(gj.type) ? null : '7 5' }, interactive: false }).addTo(map);
+      map.fitBounds(GS.area.getBounds(), { padding: [40, 40], maxZoom: 18 });
+    } else if (p.boundingbox) { const b = p.boundingbox.map(Number); map.fitBounds([[b[0], b[2]], [b[1], b[3]]], { maxZoom: 18, padding: [40, 40] }); }
+    else map.setView(ll, 17);
+  }
+  GS.title = title; GS.mk = L.marker(ll).addTo(map);
+  GS.mk.bindPopup(`<div style="min-width:210px"><b>📍 ${esc(title)}</b>${sub ? `<div class="tl-note" style="margin-top:2px">${esc(sub)}</div>` : ''}
+    <div class="tl-row"><button class="tl-btn wa" onclick="gsGuide()">🧭 Guider (GPS)</button>
+      <button class="tl-btn" onclick="gsToLoc(${ll.lat}, ${ll.lng})">📍 Plan de localisation</button>
+      <button class="tl-btn" onclick="gsToSig(${ll.lat}, ${ll.lng})">📣 Signaler ici</button>
+      <button class="tl-btn" onclick="gsClearMark()">✕ Effacer</button></div></div>`, { maxWidth: 300 });
+  GS.ll = ll;
+  if (guide) { gsGuide(); return; }
+  setTimeout(() => GS.mk && GS.mk.openPopup(), 450);
+}
+function gsGuide() { if (!GS.ll) return; map.closePopup(); startNav(GS.title || 'Lieu recherché', GS.ll); }
+// GPS tab (or ▶ Guider of the Lieux tab) with a text that is not a permit: the first place found, then guidance
+async function gsGuideText(q) {
+  if (!q || q.length < 2) return alert('Tapez une rue, un quartier ou un lieu.');
+  let c = null; try { c = readBorne(q); } catch (e) {}
+  if (c) { gsPick({ k: 'xy', c }, true); return; }
+  setDataStatus(`🔎 Recherche de « ${q} »…`);
+  try {
+    const base = 'https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&polygon_geojson=1&polygon_threshold=0.0003&accept-language=fr&countrycodes=cm&limit=1&q=';
+    let j = GS.cache.get(q);
+    if (!j) { j = await (await fetch(base + encodeURIComponent(q) + '&viewbox=11.33,4.06,11.66,3.70&bounded=1')).json(); if (!j.length) j = await (await fetch(base + encodeURIComponent(q))).json(); }
+    setDataStatus('');
+    if (!j.length) return alert(`Aucun permis ni lieu trouvé pour « ${q} ».`);
+    gsPick({ k: 'place', p: j[0] }, true);
+  } catch (e) { setDataStatus(''); alert('Recherche des lieux indisponible (connexion Internet ?).'); }
+}
+function gsToLoc(lat, lng) { map.closePopup(); locStart(); TL.loc.title = GS.title || ''; locSet(L.latLng(lat, lng)); }
+function gsToSig(lat, lng) { map.closePopup(); sigStart(); sigSet(L.latLng(lat, lng)); }
