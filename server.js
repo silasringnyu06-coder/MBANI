@@ -360,7 +360,7 @@ const PERSONAL = ['proprietaire_nui', 'proprietaire_telephone', 'proprietaire_em
   'sexe', 'cni', 'co_owners', 'titre_foncier', 'num_tit_foncier_mère', 'num_tit_foncier_mere', 'title_rec_no', 'prop_cert_no',
   'prop_cert_date', 'qualite_demandeur', 'code_personnel'];
 // Version check: open /api/version in the browser to see which server.js is running
-app.get('/api/version', (req, res) => res.json({ version: 64, app: 'MBANI WebGIS', admin_configured: !!(process.env.ADMIN_USER && process.env.ADMIN_CODE), token_secret: !!process.env.TOKEN_SECRET }));
+app.get('/api/version', (req, res) => res.json({ version: 65, app: 'MBANI WebGIS', admin_configured: !!(process.env.ADMIN_USER && process.env.ADMIN_CODE), token_secret: !!process.env.TOKEN_SECRET }));
 
 app.get('/api/public/permits', (req, res) => sendPublicPermits(res));
 async function sendPublicPermits(res) {
@@ -1808,33 +1808,74 @@ app.post('/api/dossiers/:id/accorder', requireAdmin, async (req, res) => {
 //  (wrong name, wrong N°, wrong date…). The old and new values are kept in permis_modification.
 //  The change is written in Supabase and in the local database; the file of origin follows.
 // =====================================================================
-const PERMIT_EDIT = {
-  permis: { numero_permis: 60, arrete_number: 60, issue_date: 'date', expiry_date: 'date', commission_date: 'date', date_depot: 'date',
-    arrondissement: 30, nature_travaux: 60, usage_bati: 60, nombre_planchers: 30, hauteur_construction: 'num', building_cost: 60,
-    cout_total_projet: 60, architecte_responsable: 100, architect_onac_no: 60, recul_voies_publiques: 'num', recul_limites_separatives: 'num' },
-  proprietaire: { nom_complet: 150, nui: 80, telephone: 30, email: 80, adresse: 150, cni: 50, sexe: 10, nationalite: 50 },
-  parcelle: { plot_no: 50, arrondissement: 30, quartier: 50, lieu_dit: 80, titre_foncier: 30, cadastral_area: 50 }
-};
-function cleanGroup(spec, b) {
-  const o = {};
-  if (!b || typeof b !== 'object') return o;
-  for (const [f, t] of Object.entries(spec)) {
-    if (!(f in b)) continue;
-    let v = b[f];
-    if (v === '' || v === null || v === undefined) { o[f] = null; continue; }
-    if (t === 'date') v = /^\d{4}-\d{2}-\d{2}$/.test(String(v).slice(0, 10)) ? String(v).slice(0, 10) : null;
-    else if (t === 'num') { const n = +String(v).replace(',', '.'); v = Number.isFinite(n) && n >= 0 ? n : null; }
-    else v = String(v).trim().slice(0, t);
-    o[f] = v;
-  }
-  return o;
+// The columns that can be corrected are read from the database itself (information_schema): EVERY column
+// of the tables is editable, except the keys (…_id), the geometries (edited with the bornes / QGIS), the columns
+// computed by the database, and the cancellation fields (managed by 🚫 Annuler / ↺ Rétablir).
+const EDIT_GROUPS = [
+  { key: 'permis', table: 'permis_construire', title: 'Permis de construire' },
+  { key: 'proprietaire', table: 'proprietaire', title: 'Propriétaire (titulaire du permis)' },
+  { key: 'terrain', table: 'proprietaire', title: 'Propriétaire du terrain (parcelle)' },
+  { key: 'personne', table: 'personne', title: 'Demandeur' },
+  { key: 'parcelle', table: 'parcelle', title: 'Parcelle' },
+  { key: 'cu', table: 'certificat_urbanisme', title: "Certificat d'urbanisme" }
+];
+const EDIT_SKIP = /(^|_)id$|^geom|^superficie_calculee$|^(date|motif|arrete)_annulation$|^annule_par$|code_personnel|mot_de_passe|password|hash|secret|token/i;
+const COLS = new Map();
+async function editableCols(table) {
+  const c = COLS.get(table);
+  if (c && Date.now() - c.t < 600000) return c.cols;
+  const r = await cloudQ(`SELECT column_name AS name, data_type, udt_name, character_maximum_length AS maxlen
+      FROM information_schema.columns
+     WHERE table_schema = current_schema() AND table_name = $1 AND is_generated = 'NEVER' AND COALESCE(is_identity, 'NO') = 'NO'
+       AND data_type NOT IN ('USER-DEFINED', 'ARRAY', 'bytea', 'json', 'jsonb')
+     ORDER BY ordinal_position`, [table]);
+  const cols = r.rows.filter(x => !EDIT_SKIP.test(x.name));
+  COLS.set(table, { t: Date.now(), cols });
+  return cols;
 }
-const changedOnly = (cur, o) => Object.fromEntries(Object.entries(o).filter(([k, v]) => {
-  const c = cur ? cur[k] : null;
-  if (v === null) return c !== null && c !== undefined && c !== '';
-  if (typeof v === 'number') return !(c !== null && c !== undefined && +c === v);
-  return String(c ?? '').slice(0, /^\d{4}-\d{2}-\d{2}$/.test(v) ? 10 : undefined) !== v;
-}));
+const kindOf = (c) => /^(int|numeric|float|decimal)/.test(c.udt_name) ? 'num' : c.udt_name === 'date' ? 'date'
+  : c.udt_name === 'bool' ? 'bool' : /^timestamp/.test(c.udt_name) ? 'ts' : 'text';
+function cleanValue(c, v) {
+  if (v === '' || v === null || v === undefined) return null;
+  const k = kindOf(c);
+  if (k === 'date') { if (!/^\d{4}-\d{2}-\d{2}$/.test(String(v).slice(0, 10))) throw Object.assign(new Error(`« ${c.name} » : date invalide.`), { status: 400 }); return String(v).slice(0, 10); }
+  if (k === 'num') {
+    const n = +String(v).replace(',', '.').replace(/\s/g, '');
+    if (!Number.isFinite(n)) throw Object.assign(new Error(`« ${c.name} » : un nombre est attendu.`), { status: 400 });
+    if (/^int/.test(c.udt_name) && !Number.isInteger(n)) throw Object.assign(new Error(`« ${c.name} » : un nombre entier est attendu.`), { status: 400 });
+    return n;
+  }
+  if (k === 'bool') return v === true || /^(true|oui|1|yes)$/i.test(String(v));
+  const t = String(v).trim();
+  return c.maxlen ? t.slice(0, c.maxlen) : t.slice(0, 5000);
+}
+const same = (cur, v) => {
+  if (v === null) return cur === null || cur === undefined || cur === '';
+  if (typeof v === 'number') return cur !== null && cur !== undefined && cur !== '' && +cur === v;
+  if (typeof v === 'boolean') return cur === v;
+  return String(cur ?? '').slice(0, /^\d{4}-\d{2}-\d{2}$/.test(v) ? 10 : undefined) === v;
+};
+// current rows of the permit and of every linked table
+async function permitFiche(id) {
+  const C = cloudQ;
+  const one = async (sql, v) => (v === null || v === undefined ? null : ((await C(sql, [v])).rows[0] || {}).j || null);
+  const P = await one(`SELECT to_jsonb(bp) - 'geom' AS j FROM permis_construire bp WHERE bp.permis_id = $1`, id);
+  if (!P) throw Object.assign(new Error('Permis introuvable dans Supabase'), { status: 404 });
+  const ownerId = P.proprietaire_id || P.personne_id || null;
+  const A = await one(`SELECT to_jsonb(pa) - 'geom' AS j FROM parcelle pa WHERE pa.parcelle_id = $1`, P.parcelle_id);
+  const rows = {
+    permis: { pk: 'permis_id', id, row: P },
+    proprietaire: { pk: 'proprietaire_id', id: ownerId, row: await one('SELECT to_jsonb(o) AS j FROM proprietaire o WHERE o.proprietaire_id = $1', ownerId) },
+    terrain: { pk: 'proprietaire_id', id: A && A.proprietaire_id, row: null },
+    personne: { pk: 'personne_id', id: P.personne_id, row: await one('SELECT to_jsonb(x) AS j FROM personne x WHERE x.personne_id = $1', P.personne_id).catch(() => null) },
+    parcelle: { pk: 'parcelle_id', id: P.parcelle_id, row: A },
+    cu: { pk: 'cu_id', id: P.cu_id, row: await one('SELECT to_jsonb(x) AS j FROM certificat_urbanisme x WHERE x.cu_id = $1', P.cu_id).catch(() => null) }
+  };
+  // the land owner is shown apart only when it is another person than the permit holder
+  if (A && A.proprietaire_id && A.proprietaire_id !== ownerId) rows.terrain.row = await one('SELECT to_jsonb(o) AS j FROM proprietaire o WHERE o.proprietaire_id = $1', A.proprietaire_id);
+  return { P, ownerId, rows };
+}
+
 // geometry of the file (WGS84 GeoJSON) -> SQL for the parcel / the building in UTM 32N
 const PLOT_UTM = (i) => `(SELECT g.geom FROM ST_Dump(ST_Transform(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($${i}::text), 4326)), 32632)) g
     WHERE GeometryType(g.geom) = 'POLYGON' ORDER BY ST_Area(g.geom) DESC LIMIT 1)`;
@@ -1852,44 +1893,57 @@ const geoText = (g) => (g ? (typeof g === 'string' ? g : JSON.stringify(g)) : nu
 // opts.fromDossier = true: the file was already updated by the caller
 async function editPermit(req, id, body, opts = {}) {
   const C = cloudQ, who = String(req.user && req.user.name || 'Administrateur').slice(0, 100);
-  const cur = (await C(`SELECT to_jsonb(bp) - 'geom' AS j FROM permis_construire bp WHERE bp.permis_id = $1`, [id])).rows[0];
-  if (!cur) { const e = new Error('Permis introuvable dans Supabase'); e.status = 404; throw e; }
-  const P = cur.j, ownerId = P.proprietaire_id || P.personne_id || null;
-  const O = ownerId ? ((await C(`SELECT to_jsonb(o) AS j FROM proprietaire o WHERE o.proprietaire_id = $1`, [ownerId])).rows[0] || {}).j || null : null;
-  const A = P.parcelle_id ? ((await C(`SELECT to_jsonb(pa) - 'geom' AS j FROM parcelle pa WHERE pa.parcelle_id = $1`, [P.parcelle_id])).rows[0] || {}).j || null : null;
-  const dp = changedOnly(P, cleanGroup(PERMIT_EDIT.permis, body.permis));
-  const dO = changedOnly(O, cleanGroup(PERMIT_EDIT.proprietaire, body.proprietaire));
-  const dA = A ? changedOnly(A, cleanGroup(PERMIT_EDIT.parcelle, body.parcelle)) : {};
-  if ('numero_permis' in dp && !dp.numero_permis) { const e = new Error('Le N° du permis ne peut pas être vide.'); e.status = 400; throw e; }
-  if ('nom_complet' in dO && !dO.nom_complet) { const e = new Error('Le nom du propriétaire ne peut pas être vide.'); e.status = 400; throw e; }
-  if (dp.numero_permis && (await C('SELECT 1 FROM permis_construire WHERE upper(numero_permis) = upper($1) AND permis_id <> $2 LIMIT 1', [dp.numero_permis, id])).rows.length) {
-    const e = new Error(`Le permis N° ${dp.numero_permis} existe déjà.`); e.status = 409; throw e; }
-  if (dA.titre_foncier && (await C('SELECT 1 FROM parcelle WHERE titre_foncier = $1 AND parcelle_id <> $2 LIMIT 1', [dA.titre_foncier, P.parcelle_id])).rows.length) {
-    const e = new Error(`Le titre foncier ${dA.titre_foncier} est déjà celui d'une autre parcelle.`); e.status = 409; throw e; }
-  const avant = {}, apres = {}, notes = [];
+  const { P, ownerId, rows } = await permitFiche(id);
+  const avant = {}, apres = {}, notes = [], diff = {};
+  // 0. keep only real columns, with the right type, and only what changed
+  for (const g of EDIT_GROUPS) {
+    const b = body && body[g.key];
+    if (!b || typeof b !== 'object') continue;
+    const cols = await editableCols(g.table).catch(() => []), cur = rows[g.key].row;
+    if (!cur && !(g.key === 'proprietaire')) continue;
+    const d = {};
+    for (const [k, v] of Object.entries(b)) {
+      const c = cols.find(x => x.name === k); if (!c) continue;
+      const nv = cleanValue(c, v);
+      if (!same(cur ? cur[k] : null, nv)) d[k] = { v: nv, cast: c.udt_name };
+    }
+    if (Object.keys(d).length) diff[g.key] = d;
+  }
+  const dp = diff.permis || {}, dO = diff.proprietaire || {}, dA = diff.parcelle || {};
+  if (dp.numero_permis && !dp.numero_permis.v) throw Object.assign(new Error('Le N° du permis ne peut pas être vide.'), { status: 400 });
+  if (dO.nom_complet && !dO.nom_complet.v) throw Object.assign(new Error('Le nom du propriétaire ne peut pas être vide.'), { status: 400 });
+  if (dp.numero_permis && (await C('SELECT 1 FROM permis_construire WHERE upper(numero_permis) = upper($1) AND permis_id <> $2 LIMIT 1', [dp.numero_permis.v, id])).rows.length)
+    throw Object.assign(new Error(`Le permis N° ${dp.numero_permis.v} existe déjà.`), { status: 409 });
+  if (dA.titre_foncier && dA.titre_foncier.v && (await C('SELECT 1 FROM parcelle WHERE titre_foncier = $1 AND parcelle_id <> $2 LIMIT 1', [dA.titre_foncier.v, P.parcelle_id])).rows.length)
+    throw Object.assign(new Error(`Le titre foncier ${dA.titre_foncier.v} est déjà celui d'une autre parcelle.`), { status: 409 });
   const upd = async (table, key, keyVal, d) => {
-    const ks = Object.keys(d); if (!ks.length) return;
-    await writeBoth(`UPDATE ${table} SET ${ks.map((k, i) => `${k} = $${i + 2}`).join(', ')} WHERE ${key} = $1`, [keyVal, ...ks.map(k => d[k])]);
+    const ks = Object.keys(d); if (!ks.length || keyVal === null || keyVal === undefined) return;
+    await writeBoth(`UPDATE ${table} SET ${ks.map((k, i) => `"${k}" = $${i + 2}::${d[k].cast}`).join(', ')} WHERE ${key} = $1`, [keyVal, ...ks.map(k => d[k].v)]);
   };
+  const note = (gk, d, cur) => { for (const k of Object.keys(d)) { avant[gk + '.' + k] = cur ? cur[k] ?? null : null; apres[gk + '.' + k] = d[k].v; } };
   // 1. the propriétaire (a new one is created if the permit had none)
-  let newOwner = null;
   if (Object.keys(dO).length) {
-    if (O) {
+    if (rows.proprietaire.row) {
       await upd('proprietaire', 'proprietaire_id', ownerId, dO);
       const n = (await C('SELECT COUNT(*)::int AS n FROM permis_construire WHERE COALESCE(proprietaire_id, personne_id) = $1', [ownerId])).rows[0].n;
       if (n > 1) notes.push(`Ce propriétaire a ${n} permis : la correction apparaît sur chacun.`);
-    } else if (dO.nom_complet) {
+    } else if (dO.nom_complet && dO.nom_complet.v) {
       const ks = Object.keys(dO);
-      newOwner = (await C(`INSERT INTO proprietaire (${ks.join(', ')}) VALUES (${ks.map((k, i) => '$' + (i + 1)).join(', ')}) RETURNING *`, ks.map(k => dO[k]))).rows[0];
-      dp.proprietaire_id = newOwner.proprietaire_id;
-      await db.localQuery(`INSERT INTO proprietaire (proprietaire_id, ${ks.join(', ')}) VALUES ($1, ${ks.map((k, i) => '$' + (i + 2)).join(', ')}) ON CONFLICT (proprietaire_id) DO NOTHING`,
-        [newOwner.proprietaire_id, ...ks.map(k => dO[k])]).catch(() => {});
-    }
-    for (const k of Object.keys(dO)) { avant['proprietaire.' + k] = O ? O[k] ?? null : null; apres['proprietaire.' + k] = dO[k]; }
+      const no = (await C(`INSERT INTO proprietaire (${ks.map(k => `"${k}"`).join(', ')}) VALUES (${ks.map((k, i) => `$${i + 1}::${dO[k].cast}`).join(', ')}) RETURNING proprietaire_id`, ks.map(k => dO[k].v))).rows[0];
+      dp.proprietaire_id = { v: no.proprietaire_id, cast: 'int4' };
+      await db.localQuery(`INSERT INTO proprietaire (proprietaire_id, ${ks.map(k => `"${k}"`).join(', ')}) VALUES ($1, ${ks.map((k, i) => `$${i + 2}::${dO[k].cast}`).join(', ')}) ON CONFLICT (proprietaire_id) DO NOTHING`,
+        [no.proprietaire_id, ...ks.map(k => dO[k].v)]).catch(() => {});
+    } else throw Object.assign(new Error('Ce permis n\'a pas encore de propriétaire : indiquez au moins son nom complet.'), { status: 400 });
+    note('proprietaire', dO, rows.proprietaire.row);
+  }
+  // 1b. the other linked records: land owner, applicant, urban certificate
+  for (const gk of ['terrain', 'personne', 'cu']) {
+    const d = diff[gk]; if (!d) continue;
+    const g = EDIT_GROUPS.find(x => x.key === gk);
+    await upd(g.table, rows[gk].pk, rows[gk].id, d); note(gk, d, rows[gk].row);
   }
   // 2. the parcel (fields), then the geometry when it comes from the file
-  await upd('parcelle', 'parcelle_id', P.parcelle_id, dA);
-  for (const k of Object.keys(dA)) { avant['parcelle.' + k] = A[k] ?? null; apres['parcelle.' + k] = dA[k]; }
+  await upd('parcelle', 'parcelle_id', P.parcelle_id, dA); note('parcelle', dA, rows.parcelle.row);
   const g = opts.geom || {};
   if (g.parcelle !== undefined) {
     const t = geoText(g.parcelle);
@@ -1902,18 +1956,17 @@ async function editPermit(req, id, body, opts = {}) {
       if ((await C('SELECT 1 FROM parcelle WHERE plot_no = $1', [plotNo])).rows.length) plotNo = (plotNo + '-' + Date.now().toString(36)).slice(0, 50);
       const pa = (await C(`INSERT INTO parcelle (proprietaire_id, plot_no, arrondissement, quartier, lieu_dit, geom)
           SELECT $1, $2, $3, $4, $5, ${PLOT_UTM(6)} RETURNING parcelle_id, plot_no, ST_AsText(geom) AS wkt`,
-        [dp.proprietaire_id || ownerId, plotNo, dd.arrondissement || null, dd.quartier ? String(dd.quartier).slice(0, 50) : null, dd.lieu_dit ? String(dd.lieu_dit).slice(0, 80) : null, t])).rows[0];
+        [(dp.proprietaire_id && dp.proprietaire_id.v) || ownerId, plotNo, dd.arrondissement || null, dd.quartier ? String(dd.quartier).slice(0, 50) : null, dd.lieu_dit ? String(dd.lieu_dit).slice(0, 80) : null, t])).rows[0];
       if (pa && pa.wkt) {
-        dp.parcelle_id = pa.parcelle_id;
+        dp.parcelle_id = { v: pa.parcelle_id, cast: 'int4' };
         await db.localQuery(`INSERT INTO parcelle (parcelle_id, proprietaire_id, plot_no, geom) VALUES ($1, $2, $3, ST_GeomFromText($4, 32632)) ON CONFLICT (parcelle_id) DO NOTHING`,
-          [pa.parcelle_id, dp.proprietaire_id || ownerId, pa.plot_no, pa.wkt]).catch(() => {});
+          [pa.parcelle_id, (dp.proprietaire_id && dp.proprietaire_id.v) || ownerId, pa.plot_no, pa.wkt]).catch(() => {});
         apres['parcelle.geom'] = 'parcelle créée (' + pa.plot_no + ')';
       }
     } else if (g.parcelle === null && P.parcelle_id) notes.push('Les bornes ont été effacées dans le dossier, mais la parcelle du permis est gardée (supprimez-la dans QGIS si besoin).');
   }
   // 3. the permit itself (with the building footprint when it comes from the file)
-  await upd('permis_construire', 'permis_id', id, dp);
-  for (const k of Object.keys(dp)) { avant['permis.' + k] = P[k] ?? null; apres['permis.' + k] = dp[k]; }
+  await upd('permis_construire', 'permis_id', id, dp); note('permis', dp, P);
   if (g.batiment !== undefined) {
     const t = geoText(g.batiment);
     try {
@@ -1936,16 +1989,33 @@ async function editPermit(req, id, body, opts = {}) {
     if (sets.length) await docQuery(`UPDATE instruction.dossier SET ${sets.join(', ')}, date_maj = now() WHERE dossier_id = $1`, vals).catch(e => notes.push('Dossier d\'origine non mis à jour : ' + errText(e)));
   }
   await C(`INSERT INTO permis_modification (permis_id, numero_permis, dossier_id, avant, apres, auteur) VALUES ($1, $2, $3, $4, $5, $6)`,
-    [id, dp.numero_permis || P.numero_permis, P.dossier_id || null, JSON.stringify(avant), JSON.stringify(apres), who]).catch(e => console.warn('permis_modification:', e.message));
+    [id, (dp.numero_permis && dp.numero_permis.v) || P.numero_permis, P.dossier_id || null, JSON.stringify(avant), JSON.stringify(apres), who]).catch(e => console.warn('permis_modification:', e.message));
   microClear();
   logEvent(req, 'permis corrigé', id, `${P.numero_permis} : ${Object.keys(apres).join(', ')}`);
   return { changed, notes, avant, apres };
 }
 
+// the whole file of a permit, every editable column of every linked table, with its current value
+app.get('/api/permits/:id/fiche', requireAdmin, async (req, res) => {
+  try {
+    const { rows } = await permitFiche(parseInt(req.params.id, 10));
+    const out = [];
+    for (const g of EDIT_GROUPS) {
+      const r = rows[g.key];
+      if (!r.row && g.key !== 'proprietaire') continue;
+      const cols = await editableCols(g.table).catch(() => []);
+      out.push({ key: g.key, title: g.title, linked: !!r.row, cols: cols.map(c => ({ name: c.name, kind: kindOf(c), maxlen: c.maxlen, value: r.row ? r.row[c.name] ?? null : null })) });
+    }
+    res.json(out);
+  } catch (e) { res.status(e.status || 500).json({ error: e.status ? e.message : 'Fiche indisponible', details: errText(e) }); }
+});
 app.put('/api/permits/:id', requireAdmin, async (req, res) => {
   const id = parseInt(req.params.id, 10);
   try { res.json({ ok: true, permis_id: id, ...(await editPermit(req, id, req.body || {})) }); }
-  catch (e) { res.status(e.status || 500).json({ error: e.status ? e.message : 'Correction impossible', details: errText(e) }); }
+  catch (e) {
+    const dup = /unique|duplicate/i.test(e.message || '');
+    res.status(e.status || (dup ? 409 : 500)).json({ error: e.status ? e.message : dup ? 'Cette valeur est déjà utilisée par un autre enregistrement (valeur unique).' : 'Correction impossible', details: errText(e) });
+  }
 });
 app.get('/api/permits/:id/modifications', requireStaff, async (req, res) => {
   try {
