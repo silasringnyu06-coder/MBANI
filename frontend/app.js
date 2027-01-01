@@ -170,13 +170,14 @@ async function enrichWithSpatialArrondissement(data) {
         code: d.zone_code,
         vocation: d.zone_vocation,
         status,
-        constructible: !/non/i.test(status),
+        constructible: !!d.derogation || !/non/i.test(status),
         maxCES: parsePOSLimit(d.ces_max, true),
         maxCOS: parsePOSLimit(d.cos_max, false),
         maxHeightM: parsePOSLimit(d.hauteur_max, false),
         raw: { ces: d.ces_max, cos: d.cos_max, h: d.hauteur_max }
       };
-      r.pos_zone = `${d.zone_code} - ${d.zone_vocation || ''}`;
+      r.derogation = d.derogation || null;
+      r.pos_zone = `${d.zone_code} - ${d.zone_vocation || ''}${d.derogation ? ' · ' + (d.derogation.nature || 'Dérogation') + ' ' + d.derogation.acte_numero : ''}`;
       r.pos_limits = `CES: ${na(d.ces_max)} | COS: ${na(d.cos_max)} | H: ${na(d.hauteur_max)}m`;
     }
   }));
@@ -218,7 +219,7 @@ function checkZoningCompliance(r) {
     maxHeightM: pos.maxHeightM ?? fallback.maxHeightM,
     maxFloors: Infinity
   } : fallback;
-  const zone = pos ? `POS ${pos.code} · ${arrLabel}` : arrLabel;
+  const zone = pos ? `POS ${pos.code}${r.derogation ? ' · ' + (r.derogation.nature === 'Dérogation' ? 'dérogation' : r.derogation.nature) : ''} · ${arrLabel}` : arrLabel;
   const area = parseFloat(r.cadastral_area || r.parcel_calculated_area || 0);
   const built = parseFloat(r.building_calculated_area || 0);
 
@@ -422,7 +423,8 @@ const zoningLayer = L.geoJSON(null, {
   },
   onEachFeature: (f, l) => {
     const p = f.properties || {};
-    l.bindPopup(infoPopup('', [['Zone Code', na(p.zone_name)], ['Vocation', na(p.zone_type)], ['CES Max', na(p.ces)], ['COS Max', na(p.cos)], ['Hauteur Max', na(p.hauteur_max) + 'm']]));
+    l.bindPopup(() => infoPopup('', [['Zone Code', na(p.zone_name)], ['Vocation', na(p.zone_type)], ['CES Max', na(p.ces)], ['COS Max', na(p.cos)], ['Hauteur Max', na(p.hauteur_max) + 'm']])
+      + (isStaffUser() && p.couche ? `<div style="margin-top:6px"><a href="#" onclick="zoneEdit('${p.couche}', ${+p.id}); return false;">${isAdmin() ? '✏️ Modifier la zone (révision) · historique' : '🕘 Historique de la zone'}</a></div>` : ''));
   }
 });
 
@@ -690,7 +692,7 @@ async function fetchAndShowParcelDiagnostic(parcelId, layer, idx) {
         <strong style="color:#0284c7;font-size:14px;">📍 Diagnostic Foncier & Urbanisme</strong><br><br>
         <div style="background:${d.status_color};color:#fff;padding:5px 8px;border-radius:4px;font-weight:bold;margin-bottom:8px;text-align:center;">${d.constructibility_status}</div>
         <strong>🏡 Quartier:</strong> ${d.quartier} (${d.commune})<br>
-        <strong>🏛️ Zone POS:</strong> ${d.zone_code} - ${d.zone_vocation}<br>
+        <strong>🏛️ Zone POS:</strong> ${d.zone_code} - ${d.zone_vocation}<br>${d.derogation ? derogLine(d.derogation) : ''}
         <strong>📏 Limit Rules:</strong> CES: ${d.ces_max} | COS: ${d.cos_max} | H: ${d.hauteur_max}m<br><br>
         <a href="#" onclick="showDetails(${idx}); return false;">View Full Details</a>
       </div>`).openPopup();
@@ -1144,7 +1146,151 @@ function decisionPanelHTML(r) {
       <div><span>Date de délivrance</span>${dec ? fmtDay(dec) : 'N/A'}</div>
       <div><span>Délai de traitement</span>${wait !== null && wait >= 0 ? wait + ' jour(s)' : '—'}</div>
       ${d ? `<div class="dec-motif"><span>Dossier d'origine</span>${esc(d.numero_dossier || '')}${isStaffUser() ? ` · <a href="#" onclick="openDossiers(${d.dossier_id}); return false;">ouvrir le dossier</a>` : ''}</div>` : ''}
-    </div>${permEditPanelHTML(r)}${cancelPanelHTML(r)}`;
+    </div>${derogPanelHTML({ parcelle_id: r.parcelle_id, pos: r.pos, derogation: r.derogation })}${permEditPanelHTML(r)}${cancelPanelHTML(r)}`;
+}
+// =====================================================================
+// DEROGATIONS AND ZONE CHANGES
+//  A plot in a non-constructible zone becomes constructible only through a legal act:
+//   - Dérogation (one plot): Minister in charge of urbanism, on the reasoned opinion of the Mayor (law 2004/003, art. 24)
+//   - Révision du POS (whole zone): arrêté préfectoral after deliberation of the municipal council (art. 39)
+//  The act (authority, number, date, reason) is required and kept; an act can be withdrawn, never silently erased.
+// =====================================================================
+const DG_AUTH = {
+  'Dérogation': 'Ministre chargé de l\'urbanisme (MINHDU), sur avis motivé du Maire – loi 2004/003, art. 24',
+  'Révision du POS': 'Préfet (arrêté préfectoral après délibération du conseil municipal) – loi 2004/003, art. 39',
+  'Décision de justice': 'Juridiction compétente',
+  'Autre acte': ''
+};
+function derogLine(g) {
+  return `<div style="background:#e0f2fe;border:1px solid #7dd3fc;border-radius:6px;padding:5px 7px;margin:4px 0;font-size:12px;color:#075985">
+    ⚖️ <b>${esc(g.nature || 'Dérogation')}</b> n° ${esc(g.acte_numero)} du ${esc(fmtDay(fullDate(g.acte_date)))} – ${esc(g.autorite || '')}${g.vocation ? `<br>Vocation accordée : <b>${esc(g.vocation)}</b>` : ''}${g.ces || g.cos || g.hauteur ? `<br>Règles de l'acte : CES ${esc(g.ces || '—')} · COS ${esc(g.cos || '—')} · H ${esc(g.hauteur || '—')} m` : ''}</div>`;
+}
+function derogKey(t) { return t.parcelle_id ? 'p' + t.parcelle_id : 'd' + t.dossier_id; }
+function derogPanelHTML(t) {
+  if (!isStaffUser() || (!t.parcelle_id && !t.dossier_id)) return '';
+  const k = derogKey(t), q = t.parcelle_id ? `parcelle_id=${t.parcelle_id}` : `dossier_id=${t.dossier_id}`;
+  const nonC = t.pos && !t.pos.constructible && !t.derogation;
+  setTimeout(() => derogLoad(k, q), 0);
+  return `<div class="dg-panel" style="margin-top:12px;border-top:1px dashed #cbd5e1;padding-top:10px">
+    <b>⚖️ Dérogation / acte rendant la parcelle constructible</b>
+    ${nonC ? '<div class="doc-muted" style="margin:4px 0">Cette parcelle est en zone <b>non constructible</b>. Elle ne devient constructible que par un acte signé : dérogation du Ministre (art. 24) ou révision du POS (art. 39).</div>' : ''}
+    <div id="dg-list-${k}" class="doc-muted" style="margin:6px 0">⏳…</div>
+    ${isAdmin() ? `<button class="doc-btn" type="button" onclick="derogForm('${k}', '${q}')">➕ Enregistrer un acte (dérogation, révision…)</button>` : ''}
+    <div id="dg-form-${k}" style="display:none;margin-top:8px"></div><div id="dg-st-${k}" style="margin-top:6px"></div></div>`;
+}
+async function derogLoad(k, q) {
+  const box = $('dg-list-' + k); if (!box) return;
+  try {
+    const rows = await apiJSON('/api/derogations?' + q);
+    box.innerHTML = rows.length ? rows.map(g => `<div style="border:1px solid ${g.statut === 'Active' ? '#7dd3fc' : '#e2e8f0'};background:${g.statut === 'Active' ? '#f0f9ff' : '#f8fafc'};border-radius:8px;padding:6px 8px;margin:4px 0;color:#0f172a">
+        <b>${g.statut === 'Active' ? '✅' : '↩️'} ${esc(g.nature)} n° ${esc(g.acte_numero)}</b> du ${esc(fmtDay(fullDate(g.acte_date)))} · ${esc(g.autorite)}
+        ${g.avis_maire_ref ? `<br><small>Avis du Maire : ${esc(g.avis_maire_ref)}</small>` : ''}${g.etude_technique ? `<br><small>Étude technique : ${esc(g.etude_technique)}</small>` : ''}
+        <br><small>Motif : ${esc(g.motif)}</small>${g.vocation_accordee || g.ces || g.cos || g.hauteur ? `<br><small>Vocation : ${esc(g.vocation_accordee || '—')} · CES ${esc(g.ces || '—')} · COS ${esc(g.cos || '—')} · H ${esc(g.hauteur || '—')} m</small>` : ''}
+        <br><small class="doc-muted">Saisi par ${esc(g.saisi_par || '')} le ${esc(fmtDay(fullDate(g.date_saisie)))}${g.statut !== 'Active' ? ` · retiré le ${esc(fmtDay(fullDate(g.date_retrait)))} : ${esc(g.motif_retrait || '')}` : ''}</small>
+        ${g.statut === 'Active' && isAdmin() ? `<br><button class="doc-btn" type="button" style="margin-top:4px" onclick="derogRetirer(${g.derogation_id}, '${k}', '${q}')">↩️ Retirer cet acte</button>` : ''}</div>`).join('')
+      : 'Aucun acte enregistré : la constructibilité suit la zone du POS / PDU.';
+  } catch (e) { box.textContent = '—'; }
+}
+function derogForm(k, q) {
+  const f = $('dg-form-' + k); if (!f) return;
+  if (f.style.display === '') { f.style.display = 'none'; return; }
+  f.style.display = '';
+  const inp = (id, lbl, type = 'text', ph = '') => `<label style="font-size:12px">${lbl}<input id="dg-${id}-${k}" type="${type}" placeholder="${esc(ph)}" style="width:100%"></label>`;
+  f.innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:6px 10px">
+      <label style="font-size:12px">Nature de l'acte *<select id="dg-nature-${k}" onchange="$('dg-autorite-${k}').value = DG_AUTH[this.value] || ''" style="width:100%">
+        ${Object.keys(DG_AUTH).map(n => `<option>${esc(n)}</option>`).join('')}</select></label>
+      <label style="font-size:12px;grid-column:span 2">Autorité signataire *<input id="dg-autorite-${k}" value="${esc(DG_AUTH['Dérogation'])}" style="width:100%"></label>
+      ${inp('num', "N° de l'acte (arrêté) *", 'text', 'ex. 000123/A/MINHDU')}${inp('date', "Date de l'acte *", 'date')}
+      ${inp('avis', 'Réf. avis motivé du Maire', 'text', 'ex. lettre n° …/CUY')}${inp('etude', 'Étude technique (géotechnique, drainage…)', 'text', 'réf. du rapport')}
+      ${inp('voc', 'Vocation accordée', 'text', 'ex. Habitat individuel')}${inp('ces', 'CES accordé', 'text', 'ex. 40 %')}${inp('cos', 'COS accordé', 'text', 'ex. 1,2')}${inp('h', 'Hauteur max (m)', 'text', 'ex. 9')}
+    </div>
+    <label style="font-size:12px;display:block;margin-top:6px">Motif / conditions de l'acte *<textarea id="dg-motif-${k}" rows="2" style="width:100%" placeholder="ex. terrain remblayé et drainé ; étude géotechnique favorable ; R+1 maximum"></textarea></label>
+    <label style="font-size:12px;display:block;margin:6px 0"><input type="checkbox" id="dg-ok-${k}"> Je confirme que cet acte a été <b>signé par l'autorité compétente</b> et que sa copie sera jointe aux documents du dossier.</label>
+    <div class="doc-muted" style="margin-bottom:6px">⚠️ En zone inondable ou de forte pente, une dérogation ne devrait suivre qu'une étude technique favorable (risque pour les vies).</div>
+    <button class="doc-btn doc-btn-main" type="button" onclick="derogSave('${k}', '${q}')">💾 Enregistrer l'acte</button>`;
+}
+async function derogSave(k, q) {
+  const v = (id) => ($(`dg-${id}-${k}`) || {}).value || '', st = $('dg-st-' + k);
+  const body = { nature: v('nature'), autorite: v('autorite').trim(), acte_numero: v('num').trim(), acte_date: v('date'), avis_maire_ref: v('avis'), etude_technique: v('etude'),
+    vocation_accordee: v('voc'), ces: v('ces'), cos: v('cos'), hauteur: v('h'), motif: v('motif').trim(), confirme: !!($(`dg-ok-${k}`) || {}).checked };
+  const [kk, id] = q.split('='); body[kk] = +id;
+  if (!body.autorite || !body.acte_numero || !body.acte_date || !body.motif) { st.innerHTML = '<span style="color:#b91c1c">❌ Autorité, numéro, date et motif de l\'acte sont obligatoires.</span>'; return; }
+  if (!body.confirme) { st.innerHTML = '<span style="color:#b91c1c">❌ Cochez la confirmation : l\'acte doit être signé par l\'autorité compétente.</span>'; return; }
+  st.innerHTML = '⏳ Enregistrement…';
+  try {
+    await apiJSON('/api/derogations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    st.innerHTML = '<span style="color:#15803d">✅ Acte enregistré : la parcelle est maintenant « constructible par dérogation ». N\'oubliez pas de joindre la copie de l\'arrêté aux documents.</span>';
+    $('dg-form-' + k).style.display = 'none';
+    derogAfter(k, q);
+  } catch (e) { st.innerHTML = `<span style="color:#b91c1c">❌ ${esc(e.message)}</span>`; }
+}
+async function derogRetirer(id, k, q) {
+  const motif = prompt('Pourquoi retirer cet acte ? (annulé par l\'autorité, erreur de saisie…)');
+  if (!motif || !motif.trim()) return;
+  const st = $('dg-st-' + k);
+  try {
+    await apiJSON(`/api/derogations/${id}/retirer`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ motif: motif.trim() }) });
+    st.innerHTML = '<span style="color:#15803d">↩️ Acte retiré : la parcelle suit de nouveau sa zone.</span>';
+    derogAfter(k, q);
+  } catch (e) { st.innerHTML = `<span style="color:#b91c1c">❌ ${esc(e.message)}</span>`; }
+}
+function derogAfter(k, q) {
+  derogLoad(k, q);
+  for (const key in spatialCache) delete spatialCache[key];   // the check must read the new status
+  if (typeof loadBuildingPermit === 'function') loadBuildingPermit().catch(() => {});
+  if (typeof refreshOverlays === 'function') refreshOverlays();
+}
+
+// Zone of the POS / PDU: details, history, and change after a revision (administrator)
+async function zoneEdit(couche, id) {
+  let box = $('zone-modal');
+  if (!box) {
+    box = document.createElement('div'); box.id = 'zone-modal';
+    box.style.cssText = 'position:fixed;inset:0;z-index:100000;background:rgba(15,23,42,.55);display:grid;place-items:center;padding:16px';
+    box.onclick = (e) => { if (e.target === box) box.remove(); };
+    document.body.appendChild(box);
+  }
+  box.innerHTML = '<div style="background:#fff;border-radius:14px;padding:18px;max-width:640px;width:100%">⏳ Lecture de la zone…</div>';
+  let j;
+  try { j = await apiJSON(`/api/zones/${couche}/${id}`); } catch (e) { box.innerHTML = `<div style="background:#fff;border-radius:14px;padding:18px">❌ ${esc(e.message)} <button class="doc-btn" onclick="$('zone-modal').remove()">Fermer</button></div>`; return; }
+  const z = j.zone, adm = isAdmin();
+  const fld = (k, lbl) => `<label style="font-size:12px">${lbl}<input data-zk="${k}" data-o="${esc(z[k] ?? '')}" value="${esc(z[k] ?? '')}" ${adm ? '' : 'disabled'} style="width:100%"></label>`;
+  box.innerHTML = `<div style="background:#fff;border-radius:14px;padding:18px 20px;max-width:680px;width:100%;max-height:90vh;overflow:auto;box-shadow:0 20px 60px rgba(0,0,0,.4)">
+    <div style="display:flex;justify-content:space-between;align-items:center"><h3 style="margin:0">🗺️ Zone ${esc(couche)} ${esc(z.Code || '')}</h3><button class="doc-btn" onclick="$('zone-modal').remove()">✕</button></div>
+    <div class="doc-muted" style="margin:4px 0 10px">${z.ha} ha${j.parcelles !== null ? ` · ${j.parcelles} parcelle(s) enregistrée(s) dans cette zone` : ''}</div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:6px 10px">
+      ${fld('Code', 'Code')}${fld('Vocation_1', 'Vocation (ex. Zone non constructible, Habitat…)')}${fld('CES', 'CES')}${fld('COS', 'COS')}${fld('Hauteur_m_', 'Hauteur max (m)')}</div>
+    ${adm ? `<div style="margin-top:10px;padding:8px 10px;background:#fff7ed;border:1px solid #fdba74;border-radius:8px;font-size:12px">
+        Une zone ne change que par une <b>révision du POS</b>, approuvée par <b>arrêté préfectoral après délibération du conseil municipal</b> (loi 2004/003, art. 39).
+        Pour une seule parcelle, utilisez plutôt une <b>dérogation</b> (dans la fiche du permis ou du dossier). Le changement s'applique à <b>toutes</b> les parcelles de la zone.</div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:6px 10px;margin-top:8px">
+        <label style="font-size:12px;grid-column:span 2">Autorité *<input id="zm-aut" value="Préfet du Mfoundi (arrêté préfectoral après délibération du conseil municipal)" style="width:100%"></label>
+        <label style="font-size:12px">N° de l'arrêté *<input id="zm-num" style="width:100%"></label><label style="font-size:12px">Date *<input id="zm-date" type="date" style="width:100%"></label></div>
+      <label style="font-size:12px;display:block;margin-top:6px">Motif *<textarea id="zm-motif" rows="2" style="width:100%" placeholder="ex. révision du POS de Yaoundé 4 : zone drainée, reclassée en habitat"></textarea></label>
+      <label style="font-size:12px;display:block;margin:6px 0"><input type="checkbox" id="zm-ok"> Je confirme que la révision a été <b>approuvée par l'autorité compétente</b>.</label>
+      <button class="doc-btn doc-btn-main" type="button" onclick="zoneSave('${couche}', ${id})">💾 Enregistrer la modification de la zone</button> <span id="zm-st"></span>` : ''}
+    <h4 style="margin:14px 0 4px">🕘 Historique de la zone</h4>
+    ${j.historique.length ? j.historique.map(h => `<div style="border-bottom:1px solid #e2e8f0;padding:4px 0;font-size:12px"><b>${esc(fmtDay(fullDate(h.date_modif)))}</b> · ${esc(h.auteur || '')} · arrêté ${esc(h.acte_numero || '')} du ${esc(fmtDay(fullDate(h.acte_date)))}<br>
+        ${Object.keys(h.apres || {}).map(k2 => `${esc(k2)} : <s style="color:#991b1b">${esc(String((h.avant || {})[k2] ?? '—'))}</s> → <b style="color:#166534">${esc(String(h.apres[k2] ?? '—'))}</b>`).join('<br>')}<br><small>${esc(h.motif || '')}</small></div>`).join('')
+      : '<div class="doc-muted" style="font-size:12px">Aucune modification : la zone est celle du POS / PDU approuvé.</div>'}
+  </div>`;
+}
+async function zoneSave(couche, id) {
+  const st = $('zm-st'), zone = {};
+  document.querySelectorAll('#zone-modal [data-zk]').forEach(i => { if (i.value.trim() !== i.dataset.o) zone[i.dataset.zk] = i.value.trim(); });
+  const body = { zone, autorite: $('zm-aut').value.trim(), acte_numero: $('zm-num').value.trim(), acte_date: $('zm-date').value, motif: $('zm-motif').value.trim(), confirme: $('zm-ok').checked };
+  if (!Object.keys(zone).length) { st.innerHTML = '<span class="doc-muted">Aucun changement.</span>'; return; }
+  if (!body.autorite || !body.acte_numero || !body.acte_date || !body.motif) { st.innerHTML = '<span style="color:#b91c1c">❌ Autorité, n°, date et motif obligatoires.</span>'; return; }
+  if (!body.confirme) { st.innerHTML = '<span style="color:#b91c1c">❌ Cochez la confirmation.</span>'; return; }
+  st.innerHTML = '⏳…';
+  try {
+    const r = await apiJSON(`/api/zones/${couche}/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    for (const key in spatialCache) delete spatialCache[key];
+    if (typeof loadBuildingPermit === 'function') loadBuildingPermit().catch(() => {});
+    if (typeof refreshOverlays === 'function') refreshOverlays();
+    await zoneEdit(couche, id);
+    const s2 = $('zm-st'); if (s2) s2.innerHTML = `<span style="color:#15803d">✅ ${r.changed} champ(s) modifié(s). Le contrôle des parcelles de la zone suit la nouvelle vocation.</span>`;
+  } catch (e) { st.innerHTML = `<span style="color:#b91c1c">❌ ${esc(e.message)}</span>`; }
 }
 // ---------- Correcting a permit already granted (administrator) ----------
 // Every field of the permit, its propriétaire and its parcel can be corrected later (typing error, new
@@ -1523,7 +1669,8 @@ async function openDossier(id) {
         </div>
         <div id="dd-status" class="doc-status"></div>
       </div>` : ''}
-    <h4 class="sat-h">📎 Documents scannés du dossier</h4><div id="doc-box">${isNew ? pendPanelHTML() : docPanelHTML(dossierTarget(d), staff && (d.decision !== 'Accordé' || isAdmin()))}</div>`);
+    <h4 class="sat-h">📎 Documents scannés du dossier</h4><div id="doc-box">${isNew ? pendPanelHTML() : docPanelHTML(dossierTarget(d), staff && (d.decision !== 'Accordé' || isAdmin()))}</div>
+    ${!isNew && staff && d.parcelle_geojson ? derogPanelHTML({ dossier_id: d.dossier_id }) : ''}`);
   if (!isNew && !d.local) loadDocuments(dossierTarget(d));
   else if (d.local) setHTML('doc-box', `<p class="doc-muted">${d.nb_docs || 0} document(s) gardé(s) dans la base locale : ils partiront dans Supabase avec le dossier.</p>`);
   // the plot of a saved file stays drawn on the map
@@ -1770,7 +1917,8 @@ function siteHTML(a, area, rings) {
     <div><b>🏛️ Arrondissement :</b> ${f(arrLabel(a.arrondissement) || a.arrondissement)}</div>
     <div><b>🏡 Quartier :</b> ${f(a.quartier)}${a.commune ? ` <small>(${esc(a.commune)})</small>` : ''}</div>
     <div><b>🗺️ Zone ${z ? esc(z.source) : ''} :</b> ${z ? `${f(z.code)} – ${f(z.vocation)}${z.part !== null && z.part < 99.5 ? ` <small>(${z.part} % de la parcelle)</small>` : ''}` : 'aucune'}</div>
-    ${z ? `<div><b>📏 Règles :</b> CES ${f(z.ces)} · COS ${f(z.cos)} · H max ${f(z.hauteur_max)} m</div>` : ''}
+    ${a.derogation ? `<div class="site-derog">${derogLine(a.derogation)}</div>` : ''}
+    ${z ? `<div><b>📏 Règles${a.derogation ? ' de la zone' : ''} :</b> CES ${f(z.ces)} · COS ${f(z.cos)} · H max ${f(z.hauteur_max)} m</div>` : ''}
     ${a.zones.filter(x => x.source === (z && z.source)).length > 1 ? `<div class="site-warn">⚠️ La parcelle est à cheval sur plusieurs zones : ${a.zones.filter(x => x.source === z.source).map(x => `${esc(x.code)} – ${esc(x.vocation || '')} (${x.part ?? '?'} %)`).join(' · ')}</div>` : ''}
     <div><b>📐 Superficie calculée :</b> ${fmtM(area)} m² · ${n} bornes${rings.length > 1 ? ` · ${rings.length} polygones` : ''}</div>
     ${utmTableHTML(rings)}`;
