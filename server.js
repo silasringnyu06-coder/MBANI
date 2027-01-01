@@ -360,7 +360,7 @@ const PERSONAL = ['proprietaire_nui', 'proprietaire_telephone', 'proprietaire_em
   'sexe', 'cni', 'co_owners', 'titre_foncier', 'num_tit_foncier_mère', 'num_tit_foncier_mere', 'title_rec_no', 'prop_cert_no',
   'prop_cert_date', 'qualite_demandeur', 'code_personnel'];
 // Version check: open /api/version in the browser to see which server.js is running
-app.get('/api/version', (req, res) => res.json({ version: 65, app: 'MBANI WebGIS', admin_configured: !!(process.env.ADMIN_USER && process.env.ADMIN_CODE), token_secret: !!process.env.TOKEN_SECRET }));
+app.get('/api/version', (req, res) => res.json({ version: 66, app: 'MBANI WebGIS', admin_configured: !!(process.env.ADMIN_USER && process.env.ADMIN_CODE), token_secret: !!process.env.TOKEN_SECRET }));
 
 app.get('/api/public/permits', (req, res) => sendPublicPermits(res));
 async function sendPublicPermits(res) {
@@ -412,7 +412,7 @@ app.get('/api/zones/bbox', async (req, res) => {
         "Code" AS zone_name,
         "CES" AS ces,
         "COS" AS cos,
-        "Hauteur_m_" AS hauteur_max,
+        "Hauteur_m_" AS hauteur_max, 'POS' AS couche,
         ST_AsGeoJSON(ST_Transform(geom, 4326))::json AS geometry 
       FROM "Zonage_pos"
       WHERE geom && ST_Transform(ST_MakeEnvelope($1, $2, $3, $4, 4326), 32632)
@@ -425,7 +425,7 @@ app.get('/api/zones/bbox', async (req, res) => {
         "Code" AS zone_name,
         "CES" AS ces,
         "COS" AS cos,
-        "Hauteur_m_" AS hauteur_max,
+        "Hauteur_m_" AS hauteur_max, 'PDU' AS couche,
         ST_AsGeoJSON(ST_Transform(geom, 4326))::json AS geometry 
       FROM "Zonage_pduy"
       WHERE geom && ST_Transform(ST_MakeEnvelope($1, $2, $3, $4, 4326), 32632);
@@ -442,7 +442,8 @@ app.get('/api/zones/bbox', async (req, res) => {
         zone_name: row.zone_name || 'N/A',
         ces: row.ces,
         cos: row.cos,
-        hauteur_max: row.hauteur_max
+        hauteur_max: row.hauteur_max,
+        couche: row.couche
       }
     }));
 
@@ -643,6 +644,19 @@ function constructibility(vocation) {
   return { status: 'Constructible', color: '#2ecc71' };
 }
 
+// An active derogation covering the plot overrides the zone: the plot becomes constructible, with the rules of the act
+const DEROG_SQL = (g) => `(SELECT json_build_object('id', d.derogation_id, 'nature', d.nature, 'autorite', d.autorite, 'acte_numero', d.acte_numero,
+      'acte_date', d.acte_date, 'motif', d.motif, 'avis_maire_ref', d.avis_maire_ref, 'etude_technique', d.etude_technique,
+      'vocation', d.vocation_accordee, 'ces', d.ces, 'cos', d.cos, 'hauteur', d.hauteur)
+    FROM derogation d WHERE d.statut = 'Active' AND d.geom IS NOT NULL AND ST_Intersects(d.geom, ST_PointOnSurface(${g}))
+    ORDER BY d.acte_date DESC LIMIT 1)`;
+const frDate = (v) => { const m = String(v || '').match(/^(\d{4})-(\d{2})-(\d{2})/); return m ? `${m[3]}/${m[2]}/${m[1]}` : ''; };
+function derogStatus(dg) {
+  return { status: `Constructible par ${String(dg.nature || 'dérogation').toLowerCase()} (${dg.acte_numero} du ${frDate(dg.acte_date)})`, color: '#0ea5e9' };
+}
+// a zone limit that says "non constructible" is not a usable limit once a derogation applies
+const usable = (v) => (v === null || v === undefined || v === '' || /non\s*-?\s*constructible/i.test(String(v)) ? null : v);
+
 // SITE ANALYSIS of a plot given by its corner coordinates (new file, before any parcel exists):
 // arrondissement and quartier that contain the plot, POS zone(s) it lies in (with the share of the plot), constructibility.
 // Body: { parcelle: [[lng, lat], ...] }
@@ -650,22 +664,24 @@ app.post('/api/analyse/site', requireStaff, async (req, res) => {
   const gj = ringGeoJSON(req.body && req.body.parcelle);
   if (!gj) return res.status(400).json({ error: 'Il faut au moins 3 bornes valides pour former la parcelle.' });
   const G = PLOT_SQL(1);
-  const rows = async (sql) => { try { return (await queryWithLocalFirst(sql, [gj])).rows; } catch (e) { console.warn('Analyse site:', e.message.split('\n')[0]); return null; } };
+  const rows = async (sql) => { try { return (await queryPermits(sql, [gj])).rows; } catch (e) { console.warn('Analyse site:', e.message.split('\n')[0]); return null; } };
   const zoneSql = (table, source) => `
     WITH g AS (SELECT ST_Transform(${G}, 32632) AS g)
     SELECT '${source}' AS source, z."Code" AS code, z."Vocation_1" AS vocation, z."CES" AS ces, z."COS" AS cos, z."Hauteur_m_" AS hauteur_max,
            ROUND((100 * ST_Area(ST_Intersection(ST_MakeValid(z.geom), g.g)) / NULLIF(ST_Area(g.g), 0))::numeric, 1) AS part
       FROM "${table}" z, g WHERE ST_Intersects(z.geom, g.g) ORDER BY part DESC NULLS LAST LIMIT 6`;
-  const [arr, qua, pos, pdu] = await Promise.all([
+  const [arr, qua, pos, pdu, dgr] = await Promise.all([
     rows(`SELECT "ARRODISSEM" AS nom FROM "Yaounde" y WHERE ST_Intersects(y.geom, ST_Transform(ST_PointOnSurface(${G}), ST_SRID(y.geom))) LIMIT 1`),
     rows(`SELECT name, commune FROM quartier q WHERE ST_Intersects(q.geom, ST_Transform(ST_PointOnSurface(${G}), ST_SRID(q.geom))) LIMIT 1`),
     rows(zoneSql('Zonage_pos', 'POS')),
-    rows(zoneSql('Zonage_pduy', 'PDU'))
+    rows(zoneSql('Zonage_pduy', 'PDU')),
+    rows(`SELECT ${DEROG_SQL(`ST_Transform(${G}, 32632)`)} AS d`)
   ]);
+  const derog = dgr && dgr[0] && dgr[0].d;
   if (!arr && !qua && !pos && !pdu) return res.status(503).json({ error: 'Couches spatiales (arrondissements, quartiers, zonage) injoignables.' });
   const zones = [...(pos || []), ...(pdu || [])].map(z => ({ ...z, part: z.part !== null ? Number(z.part) : null }));
   const main = (pos && pos[0]) || (pdu && pdu[0]) || null;    // the POS (detailed plan) has priority over the PDU
-  const c = constructibility(main && main.vocation);
+  const c = derog ? derogStatus(derog) : constructibility(main && main.vocation);
   const q = qua && qua[0];
   res.json({
     arrondissement: (arr && arr[0] && arr[0].nom) || (q && q.commune) || null,
@@ -673,8 +689,9 @@ app.post('/api/analyse/site', requireStaff, async (req, res) => {
     commune: (q && q.commune) || null,
     zone: main && { ...main, part: main.part !== null ? Number(main.part) : null },
     zones,
-    constructibility_status: main ? c.status : 'Zone non couverte par le POS / PDU',
-    status_color: main ? c.color : '#64748b'
+    constructibility_status: (main || derog) ? c.status : 'Zone non couverte par le POS / PDU',
+    status_color: (main || derog) ? c.color : '#64748b',
+    derogation: derog || null
   });
 });
 
@@ -694,7 +711,8 @@ app.get('/api/parcelle/spatial-info/:id', async (req, res) => {
         COALESCE(z_pos."Code", z_pdu."Code") AS zone_code,
         COALESCE(z_pos."CES", z_pdu."CES") AS zone_ces,
         COALESCE(z_pos."COS", z_pdu."COS") AS zone_cos,
-        COALESCE(z_pos."Hauteur_m_", z_pdu."Hauteur_m_") AS zone_hauteur_max
+        COALESCE(z_pos."Hauteur_m_", z_pdu."Hauteur_m_") AS zone_hauteur_max,
+        ${DEROG_SQL('pa.geom')} AS derogation
       FROM parcelle pa
       LEFT JOIN "quartier" q ON ST_Intersects(ST_Transform(pa.geom, 4326), q.geom)
       LEFT JOIN "Zonage_pos" z_pos ON ST_Intersects(pa.geom, z_pos.geom)
@@ -703,14 +721,17 @@ app.get('/api/parcelle/spatial-info/:id', async (req, res) => {
       LIMIT 1;
     `;
 
-    const result = await queryWithLocalFirst(query, [parcelId]);
+    const result = await queryPermits(query, [parcelId]);   // Supabase first: it holds the derogations entered online
 
     if (result.rows.length === 0) {
       return res.status(404).json({ error: 'Parcel not found or outside covered spatial data limits.' });
     }
 
-    const info = result.rows[0];
-    const { status: constructibilityStatus, color: statusColor } = constructibility(info.zone_type);
+    const info = result.rows[0], dg = info.derogation;
+    const { status: constructibilityStatus, color: statusColor } = dg ? derogStatus(dg) : constructibility(info.zone_type);
+    if (dg) {   // the rules of the act replace those of the zone; where the act gives none, the zone's usable value (or none)
+      info.zone_ces = dg.ces || usable(info.zone_ces); info.zone_cos = dg.cos || usable(info.zone_cos); info.zone_hauteur_max = dg.hauteur || usable(info.zone_hauteur_max);
+    }
 
     res.json({
       parcel_id: info.parcelle_id,
@@ -724,7 +745,9 @@ app.get('/api/parcelle/spatial-info/:id', async (req, res) => {
       cos_max: info.zone_cos || 'N/A',
       hauteur_max: info.zone_hauteur_max || 'N/A',
       constructibility_status: constructibilityStatus,
-      status_color: statusColor
+      status_color: statusColor,
+      derogation: dg || null,
+      zone_vocation_accordee: dg && dg.vocation ? dg.vocation : undefined
     });
   } catch (err) {
     logOnce('Spatial Info Error:' + errText(err), 'Spatial Info Error:', errText(err));
@@ -1179,6 +1202,26 @@ const SCHEMA_SQL = [
      permis_id INTEGER, numero_permis VARCHAR(60), dossier_id INTEGER,
      donnees JSONB, parcelle JSONB, motif VARCHAR(500), auteur VARCHAR(100),
      date_suppression TIMESTAMPTZ NOT NULL DEFAULT now()
+   )`,
+  // derogations (art. 24 of law 2004/003: granted by the Minister in charge of urbanism on the reasoned opinion of the Mayor)
+  // and other legal acts that make a plot constructible although its POS / PDU zone is not; the plot shape is kept
+  `CREATE TABLE IF NOT EXISTS derogation (
+     derogation_id SERIAL PRIMARY KEY,
+     parcelle_id INTEGER, dossier_id INTEGER,
+     nature VARCHAR(40) NOT NULL DEFAULT 'Dérogation',
+     autorite VARCHAR(120) NOT NULL, acte_numero VARCHAR(80) NOT NULL, acte_date DATE NOT NULL,
+     avis_maire_ref VARCHAR(120), motif TEXT NOT NULL, etude_technique VARCHAR(250),
+     vocation_accordee VARCHAR(150), ces VARCHAR(30), cos VARCHAR(30), hauteur VARCHAR(30),
+     statut VARCHAR(20) NOT NULL DEFAULT 'Active', date_retrait TIMESTAMPTZ, motif_retrait TEXT,
+     saisi_par VARCHAR(100), date_saisie TIMESTAMPTZ NOT NULL DEFAULT now(),
+     geom geometry(Polygon, 32632)
+   )`,
+  `CREATE INDEX IF NOT EXISTS derogation_geom_idx ON derogation USING gist (geom)`,
+  // every change of a zone of the POS / PDU (after a revision approved by arrêté préfectoral), with old and new values
+  `CREATE TABLE IF NOT EXISTS zone_modification (
+     id SERIAL PRIMARY KEY, couche VARCHAR(10) NOT NULL, zone_id INTEGER NOT NULL,
+     avant JSONB, apres JSONB, autorite VARCHAR(120), acte_numero VARCHAR(80), acte_date DATE, motif TEXT,
+     auteur VARCHAR(100), date_modif TIMESTAMPTZ NOT NULL DEFAULT now()
    )`,
   // history of every correction made to a permit after it was granted (before / after values, who, when)
   `CREATE TABLE IF NOT EXISTS permis_modification (
@@ -1801,6 +1844,125 @@ app.post('/api/dossiers/:id/accorder', requireAdmin, async (req, res) => {
 //    made from the bornes of the file) are removed from the main tables, a full copy is kept in permis_supprime,
 //    the scanned documents stay with the file, and the file goes back to « En attente » to be decided again.
 // =====================================================================
+
+// =====================================================================
+// DEROGATIONS AND ZONE CHANGES (administrator)
+//  A plot in a non-constructible zone becomes constructible only through a legal act, kept with its reference:
+//   - a DEROGATION for one plot: granted by the Minister in charge of urbanism on the reasoned opinion of the Mayor
+//     (law 2004/003, art. 24); the zone stays as it is, the plot gets an exception;
+//   - a REVISION of the POS for a whole zone: approved by arrêté préfectoral after deliberation of the municipal
+//     council (art. 39); the type of the zone itself is changed.
+//  Nothing is changed without the number and the date of the act; the history keeps the old values.
+// =====================================================================
+const DEROG_NATURES = ['Dérogation', 'Révision du POS', 'Décision de justice', 'Autre acte'];
+const clip = (v, n) => (v === undefined || v === null || String(v).trim() === '' ? null : String(v).trim().slice(0, n));
+const isoOk = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || '').slice(0, 10)) ? String(v).slice(0, 10) : null;
+
+app.get('/api/derogations', requireStaff, async (req, res) => {
+  const pid = parseInt(req.query.parcelle_id, 10), did = parseInt(req.query.dossier_id, 10);
+  try {
+    const r = await cloudQ(`SELECT derogation_id, parcelle_id, dossier_id, nature, autorite, acte_numero, acte_date, avis_maire_ref, motif, etude_technique,
+        vocation_accordee, ces, cos, hauteur, statut, date_retrait, motif_retrait, saisi_par, date_saisie
+      FROM derogation WHERE ($1::int IS NULL OR parcelle_id = $1) AND ($2::int IS NULL OR dossier_id = $2)
+      ORDER BY date_saisie DESC LIMIT 100`, [Number.isInteger(pid) ? pid : null, Number.isInteger(did) ? did : null]);
+    res.json(r.rows);
+  } catch (e) { res.json([]); }
+});
+
+app.post('/api/derogations', requireAdmin, async (req, res) => {
+  const b = req.body || {}, who = String(req.user && req.user.name || 'Administrateur').slice(0, 100);
+  const pid = parseInt(b.parcelle_id, 10), did = parseInt(b.dossier_id, 10);
+  const d = {
+    nature: DEROG_NATURES.includes(b.nature) ? b.nature : 'Dérogation',
+    autorite: clip(b.autorite, 120), acte_numero: clip(b.acte_numero, 80), acte_date: isoOk(b.acte_date),
+    avis_maire_ref: clip(b.avis_maire_ref, 120), motif: clip(b.motif, 2000), etude_technique: clip(b.etude_technique, 250),
+    vocation_accordee: clip(b.vocation_accordee, 150), ces: clip(b.ces, 30), cos: clip(b.cos, 30), hauteur: clip(b.hauteur, 30)
+  };
+  if (!Number.isInteger(pid) && !Number.isInteger(did)) return res.status(400).json({ error: 'Indiquez la parcelle ou le dossier concerné.' });
+  if (!d.autorite || !d.acte_numero || !d.acte_date || !d.motif)
+    return res.status(400).json({ error: "L'autorité, le numéro et la date de l'acte, et le motif sont obligatoires : sans acte légal, la zone ne peut pas être changée." });
+  if (b.confirme !== true) return res.status(400).json({ error: "Confirmez que l'acte a été signé par l'autorité compétente." });
+  try {
+    // the shape of the exception: the parcel, or the plot drawn in the file
+    const geoSql = Number.isInteger(pid)
+      ? `(SELECT (SELECT g.geom FROM ST_Dump(ST_MakeValid(pa.geom)) g WHERE GeometryType(g.geom) = 'POLYGON' ORDER BY ST_Area(g.geom) DESC LIMIT 1) FROM parcelle pa WHERE pa.parcelle_id = $14)`
+      : `(SELECT (SELECT g.geom FROM ST_Dump(ST_Transform(ST_MakeValid(x.geom_parcelle), 32632)) g WHERE GeometryType(g.geom) = 'POLYGON' ORDER BY ST_Area(g.geom) DESC LIMIT 1) FROM instruction.dossier x WHERE x.dossier_id = $14)`;
+    const vals = [Number.isInteger(pid) ? pid : null, Number.isInteger(did) ? did : null, d.nature, d.autorite, d.acte_numero, d.acte_date, d.avis_maire_ref,
+      d.motif, d.etude_technique, d.vocation_accordee, d.ces, d.cos, d.hauteur, Number.isInteger(pid) ? pid : did, who];
+    const r = (await cloudQ(`INSERT INTO derogation (parcelle_id, dossier_id, nature, autorite, acte_numero, acte_date, avis_maire_ref, motif, etude_technique,
+        vocation_accordee, ces, cos, hauteur, geom, saisi_par)
+      VALUES ($1, $2, $3, $4, $5, $6::date, $7, $8, $9, $10, $11, $12, $13, ${geoSql}, $15)
+      RETURNING derogation_id, ST_AsText(geom) AS wkt`, vals)).rows[0];
+    if (!r.wkt) {
+      await cloudQ('DELETE FROM derogation WHERE derogation_id = $1', [r.derogation_id]);
+      return res.status(400).json({ error: Number.isInteger(pid) ? "Cette parcelle n'a pas de forme dessinée." : "Ce dossier n'a pas encore de bornes : saisissez d'abord la parcelle." });
+    }
+    await db.localQuery(`INSERT INTO derogation (derogation_id, parcelle_id, dossier_id, nature, autorite, acte_numero, acte_date, avis_maire_ref, motif, etude_technique,
+        vocation_accordee, ces, cos, hauteur, geom, saisi_par)
+      VALUES ($16, $1, $2, $3, $4, $5, $6::date, $7, $8, $9, $10, $11, $12, $13, ST_GeomFromText($14, 32632), $15) ON CONFLICT (derogation_id) DO NOTHING`,
+      [...vals.slice(0, 13), r.wkt, who, r.derogation_id]).catch(() => {});
+    microClear();
+    logEvent(req, 'dérogation enregistrée', null, `${d.nature} ${d.acte_numero} du ${d.acte_date} – ${Number.isInteger(pid) ? 'parcelle ' + pid : 'dossier ' + did}`);
+    res.json({ ok: true, derogation_id: r.derogation_id });
+  } catch (e) { res.status(500).json({ error: "Enregistrement de l'acte impossible", details: errText(e) }); }
+});
+
+app.post('/api/derogations/:id/retirer', requireAdmin, async (req, res) => {
+  const id = parseInt(req.params.id, 10), motif = clip(req.body && req.body.motif, 2000);
+  if (!motif) return res.status(400).json({ error: 'Indiquez pourquoi l\'acte est retiré (annulation, erreur de saisie…).' });
+  try {
+    const r = await writeBoth(`UPDATE derogation SET statut = 'Retirée', date_retrait = now(), motif_retrait = $2 WHERE derogation_id = $1 AND statut = 'Active'`, [id, motif]);
+    microClear();
+    logEvent(req, 'dérogation retirée', null, `n° ${id} : ${motif}`);
+    res.json({ ok: true, changed: r && r.cloud ? r.cloud.rowCount : null });
+  } catch (e) { res.status(500).json({ error: 'Retrait impossible', details: errText(e) }); }
+});
+
+// change of a zone of the POS / PDU after a revision
+const ZONE_TABLE = { POS: 'Zonage_pos', PDU: 'Zonage_pduy' };
+const ZONE_FIELDS = { Code: 30, Vocation_1: 150, CES: 30, COS: 30, Hauteur_m_: 30 };
+app.get('/api/zones/:couche/:id', requireStaff, async (req, res) => {
+  const t = ZONE_TABLE[String(req.params.couche).toUpperCase()], id = parseInt(req.params.id, 10);
+  if (!t || !Number.isInteger(id)) return res.status(400).json({ error: 'Zone inconnue' });
+  try {
+    const z = (await queryWithLocalFirst(`SELECT id, "Code", "Vocation_1", "CES", "COS", "Hauteur_m_", ROUND((ST_Area(geom) / 10000)::numeric, 2) AS ha FROM "${t}" WHERE id = $1`, [id])).rows[0];
+    if (!z) return res.status(404).json({ error: 'Zone introuvable' });
+    const h = await cloudQ('SELECT avant, apres, autorite, acte_numero, acte_date, motif, auteur, date_modif FROM zone_modification WHERE couche = $1 AND zone_id = $2 ORDER BY date_modif DESC LIMIT 30',
+      [String(req.params.couche).toUpperCase(), id]).then(r => r.rows).catch(() => []);
+    const n = await queryWithLocalFirst(`SELECT COUNT(*)::int AS n FROM parcelle pa, "${t}" z WHERE z.id = $1 AND ST_Intersects(z.geom, ST_PointOnSurface(pa.geom))`, [id]).then(r => r.rows[0].n).catch(() => null);
+    res.json({ zone: z, historique: h, parcelles: n });
+  } catch (e) { res.status(500).json({ error: 'Lecture de la zone impossible', details: errText(e) }); }
+});
+app.put('/api/zones/:couche/:id', requireAdmin, async (req, res) => {
+  const couche = String(req.params.couche).toUpperCase(), t = ZONE_TABLE[couche], id = parseInt(req.params.id, 10), b = req.body || {};
+  if (!t || !Number.isInteger(id)) return res.status(400).json({ error: 'Zone inconnue' });
+  const acte = { autorite: clip(b.autorite, 120), acte_numero: clip(b.acte_numero, 80), acte_date: isoOk(b.acte_date), motif: clip(b.motif, 2000) };
+  if (!acte.autorite || !acte.acte_numero || !acte.acte_date || !acte.motif)
+    return res.status(400).json({ error: "L'autorité, le numéro et la date de l'arrêté, et le motif sont obligatoires pour modifier une zone." });
+  if (b.confirme !== true) return res.status(400).json({ error: "Confirmez que la révision a été approuvée par l'autorité compétente." });
+  try {
+    const cur = (await queryWithLocalFirst(`SELECT "Code", "Vocation_1", "CES", "COS", "Hauteur_m_" FROM "${t}" WHERE id = $1`, [id])).rows[0];
+    if (!cur) return res.status(404).json({ error: 'Zone introuvable' });
+    const d = {};
+    for (const [f, n] of Object.entries(ZONE_FIELDS)) if (f in (b.zone || {})) { const v = clip(b.zone[f], n); if (String(v ?? '') !== String(cur[f] ?? '')) d[f] = v; }
+    if (!Object.keys(d).length) return res.json({ ok: true, changed: 0 });
+    if ('Vocation_1' in d && !d.Vocation_1) return res.status(400).json({ error: 'La vocation de la zone ne peut pas être vide.' });
+    const ks = Object.keys(d);
+    // each column keeps its own type (text or number): the new value is cast to it
+    const types = (await cloudQ(`SELECT column_name, udt_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1`, [t])).rows;
+    const ty = (k) => ((types.find(x => x.column_name === k) || {}).udt_name || 'text');
+    for (const k of ks) if (/^(int|float|numeric)/.test(ty(k)) && d[k] !== null && !Number.isFinite(+String(d[k]).replace(',', '.')))
+      return res.status(400).json({ error: `« ${k} » est un nombre dans cette couche (ex. 0.4), pas « ${d[k]} ».` });
+    const val = (k) => (d[k] !== null && /^(int|float|numeric)/.test(ty(k)) ? String(d[k]).replace(',', '.') : d[k]);
+    await writeBoth(`UPDATE "${t}" SET ${ks.map((k, i) => `"${k}" = $${i + 2}::${ty(k)}`).join(', ')} WHERE id = $1`, [id, ...ks.map(val)]);
+    const avant = Object.fromEntries(ks.map(k => [k, cur[k] ?? null]));
+    await writeBoth(`INSERT INTO zone_modification (couche, zone_id, avant, apres, autorite, acte_numero, acte_date, motif, auteur) VALUES ($1, $2, $3, $4, $5, $6, $7::date, $8, $9)`,
+      [couche, id, JSON.stringify(avant), JSON.stringify(d), acte.autorite, acte.acte_numero, acte.acte_date, acte.motif, String(req.user && req.user.name || 'Administrateur').slice(0, 100)]).catch(e => console.warn('zone_modification:', e.message));
+    microClear();
+    logEvent(req, 'zone modifiée', null, `${couche} ${id} (${cur.Code}) : ${ks.join(', ')} – ${acte.acte_numero}`);
+    res.json({ ok: true, changed: ks.length, avant, apres: d });
+  } catch (e) { res.status(500).json({ error: 'Modification de la zone impossible', details: errText(e) }); }
+});
 
 // =====================================================================
 // CORRECTING A PERMIT AFTER IT WAS GRANTED (administrator)
